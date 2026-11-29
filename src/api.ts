@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
-import { Env, forms, fetchAsset, fetchAllData, normalise, buildSchema, koboHeaders } from './kobo'
+import { Env, forms, pilotForms, fetchAsset, fetchAllData, normalise, buildSchema, buildModuleSchema, koboHeaders, MODULES, moduleOf } from './kobo'
 import { THEMES, THEME_BY_CODE, DIMENSIONS, OBJECTIVES, codeItems, emergentTerms, SKIP_TEXT, anonymise } from './codebook'
 import SCHEMA from './schema.json'
 import LGS from './lgs.json'
@@ -17,7 +17,7 @@ app.onError((e, c) => { console.error(e); return c.json({ error: String((e as an
 
 const J = (s: any, d: any = null) => { try { return s ? JSON.parse(s) : d } catch { return d } }
 const LG_BY: Record<string, any> = Object.fromEntries((LGS as any[]).map(l => [l.code, l]))
-const lgLabel = (c: string) => LG_BY[c]?.label || c
+const lgLabel = (c: string) => LG_BY[c]?.label || String(c || '').split('_').map(w => /^(mc|tc)$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
 const qlabel = (fs: any, k: string) => (fs?.q?.[k]?.l || k).replace(/^[A-H]\d+(?:\.\d+)?[a-z]?\.\s*/, '').replace(/\s*\(.*$/, '').slice(0, 140)
 type FS = { uid: string; kind: string; name: string; q: any; ch: any; meta: any; order: string[] }
 async function formSchemas(c: any): Promise<Record<string, FS>> {
@@ -40,22 +40,50 @@ const admin = async (c: any, next: any) => {
   await next()
 }
 
+// ---------- study cohorts ----------
+// main  = the combined "All Tools" form (the real study; counts toward the 385 targets)
+// pilot = the earlier separate forms (kept, never deleted, used as additional evidence in the analysis)
+type Cohort = 'main' | 'pilot' | 'all'
+const pilotUids = (env: Env) => pilotForms(env).map(f => f.uid)
+const cohortOfUid = (env: Env, uid: string): 'main' | 'pilot' => pilotUids(env).includes(String(uid || '').split('#')[0]) ? 'pilot' : 'main'
+const cohortQ = (c: any, def: Cohort): Cohort => { const q = c.req.query('cohort'); return q === 'main' || q === 'pilot' || q === 'all' ? q : def }
+
+// One entry per form code (A1..B2), combining the main and pilot forms; the main form's question set wins
+function formGroups(c: any, fsm: Record<string, FS>) {
+  const g = new Map<string, { code: string; fs: FS; uids: Set<string> }>()
+  for (const f of Object.values(fsm)) {
+    const code = f.meta?.code || ''; if (!code) continue
+    const e = g.get(code)
+    if (!e) g.set(code, { code, fs: f, uids: new Set([f.uid]) })
+    else { e.uids.add(f.uid); if (cohortOfUid(c.env, e.fs.uid) === 'pilot' && cohortOfUid(c.env, f.uid) === 'main') e.fs = f }
+  }
+  return [...g.values()].sort((a, b) => a.code.localeCompare(b.code))
+}
+
 // ---------- shared loaders ----------
 type Sub = any
-async function loadSubs(c: any, opts: { consented?: boolean; all?: boolean; raw?: boolean } = {}): Promise<Sub[]> {
+// def = which cohort an endpoint shows unless the dashboard filter says otherwise (field tracking: main; analysis: all)
+async function loadSubs(c: any, opts: { consented?: boolean; all?: boolean; raw?: boolean; def?: Cohort; cohort?: Cohort } = {}): Promise<Sub[]> {
   const { results } = await c.env.DB.prepare(`SELECT s.*, json_extract(f.schema,'$.meta.code') AS code FROM submissions s LEFT JOIN forms f ON f.uid=s.form_uid ORDER BY s.id`).all()
   const region = opts.raw ? '' : c.req.query('region'), lg = opts.raw ? '' : c.req.query('lg'), grp = opts.raw ? '' : c.req.query('grp')
-  return results.filter((s: any) => (!region || s.region === region) && (!lg || s.lg === lg) && (!grp || s.grp === grp)
+  const co = opts.cohort || cohortQ(c, opts.def || 'all')
+  return results.map((s: any) => ({ ...s, cohort: cohortOfUid(c.env, s.form_uid) })).filter((s: any) => (!region || s.region === region) && (!lg || s.lg === lg) && (!grp || s.grp === grp)
+    && (co === 'all' || s.cohort === co)
     && (opts.all || s.field_status !== 'test')
     && (!opts.consented || s.consent_interview !== 'no'))
     .map((s: any) => ({ ...s, code: s.code || '', answers: J(s.answers, {}), texts: J(s.texts, {}) }))
 }
-const codeFilter = (c: any) => {
+const codeFilter = (c: any, def: Cohort = 'all') => {
   const w: string[] = [], b: any[] = []
   for (const k of ['region', 'lg', 'grp', 'dimension', 'objective', 'theme', 'polarity', 'evidence']) {
     const v = c.req.query(k); if (v) { w.push(`${k}=?`); b.push(v) }
   }
   const src = c.req.query('source'); if (src === 'audio') w.push("source='audio'"); else if (src === 'text') w.push("source LIKE 'field:%'")
+  const co = cohortQ(c, def), pu = pilotUids(c.env)
+  if (co !== 'all') {
+    if (!pu.length) { if (co === 'pilot') w.push('1=0') }
+    else { w.push(`submission_id ${co === 'pilot' ? 'IN' : 'NOT IN'} (SELECT id FROM submissions WHERE form_uid IN (${pu.map(() => '?').join(',')}))`); b.push(...pu) }
+  }
   return { where: w.length ? 'WHERE ' + w.join(' AND ') : '', b }
 }
 const inc = (o: any, k: any, n = 1) => { if (k !== undefined && k !== null && k !== '') o[k] = (o[k] || 0) + n }
@@ -82,7 +110,8 @@ app.post('/api/sync', admin, async (c) => {
   if (!env.KOBO_TOKEN) return c.json({ error: 'KOBO_TOKEN secret not configured' }, 400)
   const limit = Math.min(Number(c.req.query('limit') || 15), 40)
   const force = c.req.query('force') === '1'
-  const fl = forms(env)
+  // The main study is synced every time; the closed pilot forms only on request (?pilot=1)
+  const fl = [...forms(env), ...(c.req.query('pilot') === '1' ? pilotForms(env) : [])]
   if (!fl.length) return c.json({ error: 'KOBO_FORMS not configured' }, 400)
   const have = new Set<number>((await env.DB.prepare('SELECT id FROM submissions WHERE is_demo=0').all()).results.map((r: any) => r.id))
   let processed = 0, remaining = 0, total = 0, removed = 0
@@ -90,21 +119,29 @@ app.post('/api/sync', admin, async (c) => {
   for (const f of fl) {
     try {
       const asset = await fetchAsset(env, f.uid)
-      const schema = buildSchema(asset)
-      await env.DB.prepare(`INSERT INTO forms (uid,kind,name,schema,last_sync,submission_count) VALUES (?,?,?,?,?,?)
-        ON CONFLICT(uid) DO UPDATE SET kind=excluded.kind,name=excluded.name,schema=excluded.schema,last_sync=excluded.last_sync,submission_count=excluded.submission_count`)
-        .bind(f.uid, f.kind, asset.name, JSON.stringify({ q: schema.q, ch: schema.ch, meta: schema.meta, order: schema.order }), new Date().toISOString(), asset.deployment__submission_count ?? 0).run()
       const data = await fetchAllData(env, f.uid)
       total += data.length
+      // "all" = the combined form: one virtual form (asset#A1 ... asset#B2) per tool; otherwise a single ordinary form
+      const units = f.kind === 'all'
+        ? Object.keys(MODULES).map(mod => ({ form: { uid: `${f.uid}#${MODULES[mod].code}`, kind: MODULES[mod].kind, mod } as any, schema: buildModuleSchema(asset, mod), name: `${MODULES[mod].code} ${MODULES[mod].title}`, count: 0, raws: data.filter((r: any) => moduleOf(r) === mod) }))
+        : [{ form: f as any, schema: buildSchema(asset), name: asset.name, count: asset.deployment__submission_count ?? data.length, raws: data }]
+      for (const u of units) {
+        if (f.kind === 'all') u.count = u.raws.length
+        await env.DB.prepare(`INSERT INTO forms (uid,kind,name,schema,last_sync,submission_count) VALUES (?,?,?,?,?,?)
+          ON CONFLICT(uid) DO UPDATE SET kind=excluded.kind,name=excluded.name,schema=excluded.schema,last_sync=excluded.last_sync,submission_count=excluded.submission_count`)
+          .bind(u.form.uid, u.form.kind, u.name, JSON.stringify({ q: u.schema.q, ch: u.schema.ch, meta: u.schema.meta, order: u.schema.order }), new Date().toISOString(), u.count).run()
+      }
       const live = new Set<number>(data.map((r: any) => r._id))
-      const gone = ((await env.DB.prepare('SELECT id FROM submissions WHERE form_uid=?').bind(f.uid).all()).results as any[]).map(r => r.id).filter((id: number) => !live.has(id))
+      const mine = f.kind === 'all' ? await env.DB.prepare('SELECT id FROM submissions WHERE form_uid LIKE ?').bind(f.uid + '#%').all() : await env.DB.prepare('SELECT id FROM submissions WHERE form_uid=?').bind(f.uid).all()
+      const gone = (mine.results as any[]).map(r => r.id).filter((id: number) => !live.has(id))
       for (const id of gone) { await env.DB.batch([env.DB.prepare('DELETE FROM codes WHERE submission_id=?').bind(id), env.DB.prepare('DELETE FROM transcripts WHERE submission_id=?').bind(id), env.DB.prepare('DELETE FROM submissions WHERE id=?').bind(id)]); removed++ }
       const off = Math.max(0, Number(c.req.query('offset') || 0))
-      const todo = force ? data.slice(off) : data.filter(r => !have.has(r._id))
+      const items = units.flatMap(u => u.raws.map((raw: any) => ({ u, raw })))
+      const todo = force ? items.slice(off) : items.filter(x => !have.has(x.raw._id))
       const batch = todo.slice(0, Math.max(0, limit - processed))
       remaining += todo.length - batch.length
-      for (const raw of batch) {
-        const n: any = normalise(f, raw, schema)
+      for (const { u, raw } of batch) {
+        const n: any = normalise(u.form, raw, u.schema)
         const st: any[] = [env.DB.prepare(`INSERT INTO submissions
           (id,form_uid,uuid,kind,submitted_at,started_at,ended_at,duration_sec,interview_date,region,lg,lg_category,affiliation,grp,enumerator_id,consent_interview,consent_audio,lat,lon,answers,texts,text_words,photo_count,audio_url,audio_name,audio_status,validation,is_demo,synced_at)
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)
@@ -167,9 +204,9 @@ async function recoverStale(c: any) {
 // Queue order: recordings whose typed notes are thinnest come first (the audio adds the most there), then oldest
 const queueRows = async (c: any, statuses: string[], ids: number[] = []) => {
   const ph = statuses.map(() => '?').join(',')
-  const rows = (await c.env.DB.prepare(`SELECT id,audio_url,audio_name,lg,grp,text_words,duration_sec,audio_status,consent_audio FROM submissions WHERE is_demo=0 AND field_status!='test' AND consent_interview!='no' AND audio_url IS NOT NULL AND audio_status IN (${ph})`).bind(...statuses).all()).results as any[]
+  const rows = (await c.env.DB.prepare(`SELECT id,form_uid,audio_url,audio_name,lg,grp,text_words,duration_sec,audio_status,consent_audio FROM submissions WHERE is_demo=0 AND field_status!='test' AND consent_interview!='no' AND audio_url IS NOT NULL AND audio_status IN (${ph})`).bind(...statuses).all()).results as any[]
   const list = ids.length ? rows.filter(r => ids.includes(r.id)) : rows
-  return list.map(r => ({ ...r, gap: Math.max(0, (THIN[r.grp] ?? 60) - (r.text_words || 0)) })).sort((a, b) => b.gap - a.gap || a.id - b.id)
+  return list.map(r => ({ ...r, pilot: cohortOfUid(c.env, r.form_uid) === 'pilot' ? 1 : 0, gap: Math.max(0, (THIN[r.grp] ?? 60) - (r.text_words || 0)) })).sort((a, b) => a.pilot - b.pilot || b.gap - a.gap || a.id - b.id)
 }
 app.get('/api/pipeline/pending', admin, async (c) => {
   await recoverStale(c)
@@ -252,7 +289,7 @@ app.get('/api/transcription', async (c) => {
   const items = subs.map((s: any) => {
     const t = trs[s.id]; const gap = Math.max(0, (THIN[s.grp] ?? 60) - (s.text_words || 0))
     const spoken = t && (t.status === 'done' || t.status === 'review') ? t.words || 0 : null
-    return { id: s.id, form: s.code, form_name: shortName(fsm[s.form_uid]?.name || ''), lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), enumerator: s.enumerator_id, ekey: enumKey(s.enumerator_id), date: s.interview_date, grp: s.grp,
+    return { id: s.id, cohort: s.cohort, form: s.code, form_name: shortName(fsm[s.form_uid]?.name || ''), lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), enumerator: s.enumerator_id, ekey: enumKey(s.enumerator_id), date: s.interview_date, grp: s.grp,
       status: s.audio_url ? s.audio_status : 'missing', session_min: s.duration_sec ? Math.round(s.duration_sec / 6) / 10 : null, typed_words: s.text_words || 0, thin_at: THIN[s.grp] ?? 60, gap, spoken_words: spoken,
       audio_min: t?.duration ? Math.round(t.duration / 6) / 10 : null, conf: t?.confidence ?? null, model: t?.model || null, language: t?.language || null, flags: J(t?.flags, []), error: t?.status === 'failed' ? t.error : null, done_at: t?.created_at || null,
       claimed: s.audio_status === 'processing' ? claims[s.id] || null : null }
@@ -267,7 +304,7 @@ app.get('/api/transcription', async (c) => {
   tot.gain_x = tot.typed_words_done ? +(tot.spoken_words_done / tot.typed_words_done).toFixed(1) : null
   const online = wk.find((w: any) => w.age_s < 90) || null
   const rtf = online?.rtf || wk[0]?.rtf || null
-  const queue = items.filter((i: any) => ['pending', 'failed'].includes(i.status)).sort((a: any, b: any) => b.gap - a.gap || a.id - b.id)
+  const queue = items.filter((i: any) => ['pending', 'failed'].includes(i.status)).sort((a: any, b: any) => (a.cohort === 'pilot' ? 1 : 0) - (b.cohort === 'pilot' ? 1 : 0) || b.gap - a.gap || a.id - b.id)
   return c.json({ workers: wk, online: !!online, recovered, totals: tot, eta_min: rtf && tot.audio_min_left ? Math.round(tot.audio_min_left * rtf) : null, rtf, items, queue_ids: queue.map((i: any) => i.id),
     thin_waiting: queue.filter((i: any) => i.gap > 0).length })
 })
@@ -308,17 +345,26 @@ app.get('/api/audio/:id', async (c) => {
 // ---------- read APIs ----------
 const GROUP_LABELS: Record<string, string> = { lg_official: 'LG officials', lg_political_enforcement: 'Political & enforcement', street_vendor_not_relocated: 'Vendors not relocated', trader_association: 'Vendors not relocated', national: 'National stakeholders', market_administrator: 'Market administrators', fgd_informal_traders: 'FGD: informal vendors', fgd_formal_traders: 'FGD: formal traders' }
 app.get('/api/forms', async (c) => {
-  const fs = await formSchemas(c)
   const cnt: any = {}; (await c.env.DB.prepare('SELECT form_uid, COUNT(*) n, SUM(CASE WHEN audio_url IS NOT NULL THEN 1 ELSE 0 END) a FROM submissions GROUP BY form_uid').all()).results.forEach((r: any) => cnt[r.form_uid] = r)
-  const kobo: any = {}; (await c.env.DB.prepare('SELECT uid,last_sync,submission_count FROM forms').all()).results.forEach((r: any) => kobo[r.uid] = r)
-  const list = forms(c.env).map(f => ({ uid: f.uid, kind: f.kind, code: fs[f.uid]?.meta?.code || '', group: fs[f.uid]?.meta?.group || '', name: shortName(fs[f.uid]?.name || f.uid), synced: !!fs[f.uid], kobo_count: kobo[f.uid]?.submission_count ?? null, in_dashboard: cnt[f.uid]?.n || 0, with_audio: cnt[f.uid]?.a || 0, last_sync: kobo[f.uid]?.last_sync || null }))
+  const rows = (await c.env.DB.prepare('SELECT uid,kind,name,schema,last_sync,submission_count FROM forms').all()).results as any[]
+  const cfg = [...forms(c.env).map(f => ({ ...f, cohort: 'main' })), ...pilotForms(c.env).map(f => ({ ...f, cohort: 'pilot' }))]
+  const list: any[] = []
+  for (const f of cfg) {
+    const mine = rows.filter(r => r.uid === f.uid || r.uid.startsWith(f.uid + '#'))
+    if (!mine.length) { list.push({ uid: f.uid, cohort: f.cohort, kind: f.kind, code: '', group: '', name: f.uid, synced: false, kobo_count: null, in_dashboard: 0, with_audio: 0, last_sync: null }); continue }
+    for (const r of mine) { const meta = J(r.schema, {}).meta || {}; list.push({ uid: r.uid, cohort: f.cohort, kind: r.kind, code: meta.code || '', group: meta.group || '', name: shortName(r.name || r.uid).replace(/^[AB]\d\s+/, ''), synced: true, kobo_count: r.submission_count ?? null, in_dashboard: cnt[r.uid]?.n || 0, with_audio: cnt[r.uid]?.a || 0, last_sync: r.last_sync || null }) }
+  }
+  list.sort((x, y) => (x.cohort === y.cohort ? 0 : x.cohort === 'main' ? -1 : 1) || x.code.localeCompare(y.code))
   return c.json({ forms: list })
 })
 app.get('/api/config', async (c) => {
   const lastSync = await c.env.DB.prepare("SELECT value FROM meta WHERE key='last_sync'").first<any>()
   const realN = await c.env.DB.prepare('SELECT COUNT(*) n FROM submissions WHERE is_demo=0').first<any>()
+  const pu = pilotUids(c.env)
+  const pilotN = pu.length ? await c.env.DB.prepare(`SELECT COUNT(*) n FROM submissions WHERE is_demo=0 AND field_status!='test' AND form_uid IN (${pu.map(() => '?').join(',')})`).bind(...pu).first<any>() : { n: 0 }
+  const mainN = await c.env.DB.prepare(`SELECT COUNT(*) n FROM submissions WHERE is_demo=0 AND field_status!='test'`).first<any>()
   return c.json({
-    lgs: LGS, regions: S.ch.region, last_sync: lastSync?.value || null, real_rows: realN?.n || 0,
+    lgs: LGS, regions: S.ch.region, last_sync: lastSync?.value || null, real_rows: realN?.n || 0, main_rows: (mainN?.n || 0) - (pilotN?.n || 0), pilot_rows: pilotN?.n || 0, pilot_configured: pu.length > 0,
     dimensions: DIMENSIONS, objectives: OBJECTIVES, themes: THEMES.map(t => ({ code: t.code, label: t.label, dim: t.dim })),
     kobo_configured: !!c.env.KOBO_TOKEN, admin_configured: !!c.env.INGEST_TOKEN,
     targets: FORM_TARGETS, target_total: targetTotal(LGS.length),
@@ -352,12 +398,13 @@ const QEXCL = new Set(['consent_interview', 'consent_audio', 'consent_fgd', 'reg
 app.get('/api/quant', async (c) => {
   const fsm = await formSchemas(c)
   const all = await loadSubs(c, { consented: true })
-  const count: any = {}; all.forEach(s => inc(count, s.form_uid))
-  const flist = Object.values(fsm).map(f => ({ uid: f.uid, code: f.meta.code || '', name: shortName(f.name), group: f.meta.group || '', n: count[f.uid] || 0 }))
+  const count: any = {}; all.forEach(s => inc(count, s.code))
+  const groups = formGroups(c, fsm)
+  const flist = groups.map(g => ({ uid: g.code, code: g.code, name: shortName(g.fs.name).replace(/^[AB]\d\s+/, ''), group: g.fs.meta.group || '', n: count[g.code] || 0 }))
   const uid = c.req.query('form') || [...flist].sort((a, b) => b.n - a.n)[0]?.uid
-  const fs = fsm[uid]
+  const fs = groups.find(g => g.code === uid)?.fs
   if (!fs) return c.json({ forms: flist, form: null, questions: [], n: 0 })
-  const subs = all.filter(s => s.form_uid === uid)
+  const subs = all.filter(s => s.code === uid)
   const out: any[] = []
   const secName = (k: string) => (fs.q[k]?.sec || '').replace(/^Section\s+/, '').replace(/:.*$/, '').replace(/^Module\s+/, 'Module ').trim()
   for (const k of fs.order) {
@@ -516,8 +563,8 @@ export function qualityFlags(s: any, tr: any) {
   return f
 }
 // Flags for every live record (single-record checks + cross-record checks). Records marked "valid" keep their flags but as acknowledged.
-async function flagMap(c: any) {
-  const subs = await loadSubs(c, { raw: true })
+async function flagMap(c: any, def: Cohort = 'main') {
+  const subs = await loadSubs(c, { raw: true, def })
   const trs: any = {}; (await c.env.DB.prepare(`SELECT submission_id,status,flags,confidence,duration,LENGTH(TRIM(COALESCE(text,'')))-LENGTH(REPLACE(TRIM(COALESCE(text,'')),' ',''))+1 AS words FROM transcripts`).all()).results.forEach((t: any) => trs[t.submission_id] = t)
   const cross = crossFlags(subs, { code: (s: any) => s.code, lg: (l: string) => LG_BY[l] })
   const m = new Map<number, Flag[]>()
@@ -541,12 +588,12 @@ app.get('/api/quality', async (c) => {
     const f = m.get(s.id) || []
     const open = f.filter(x => !x.ack)
     open.forEach(x => { inc(counts, x.k); inc(byGroup, FLAG_INFO[x.k]?.group || 'data') })
-    if (f.length || s.field_status === 'recheck') flagged.push({ id: s.id, lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), form: s.code, grp: s.grp, enumerator: s.enumerator_id, ekey: enumKey(s.enumerator_id), date: s.interview_date, status: s.field_status || 'auto', note: s.field_note || '', flags: f, high: openHigh(f), open: open.length })
+    if (f.length || s.field_status === 'recheck') flagged.push({ id: s.id, cohort: s.cohort, lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), form: s.code, grp: s.grp, enumerator: s.enumerator_id, ekey: enumKey(s.enumerator_id), date: s.interview_date, status: s.field_status || 'auto', note: s.field_note || '', flags: f, high: openHigh(f), open: open.length })
   }
   flagged.sort((a, b) => b.high - a.high || b.open - a.open || b.id - a.id)
   const live = subs.filter((s: any) => s.consent_interview !== 'no')
   const clean = live.filter((s: any) => !openHigh(m.get(s.id))).length
-  const tests = (await loadSubs(c, { all: true, raw: true })).filter((s: any) => s.field_status === 'test').map((s: any) => ({ id: s.id, form: s.code, lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), enumerator: s.enumerator_id, note: s.field_note || '', date: s.interview_date }))
+  const tests = (await loadSubs(c, { all: true, raw: true, def: 'main' })).filter((s: any) => s.field_status === 'test').map((s: any) => ({ id: s.id, form: s.code, lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), enumerator: s.enumerator_id, note: s.field_note || '', date: s.interview_date }))
   return c.json({ counts, by_group: byGroup, info: FLAG_INFO, flagged, tests, total: live.length, clean, clean_pct: live.length ? clean / live.length : null })
 })
 
@@ -623,7 +670,7 @@ app.get('/api/field', async (c) => {
     }
     return f
   }
-  const byForm = Object.values(fsm).map(fs => ({ code: fs.meta.code || '', name: shortName(fs.name), group: fs.meta.group, ...funnel(subs.filter(s => s.form_uid === fs.uid)) })).sort((a, b) => a.code.localeCompare(b.code))
+  const byForm = formGroups(c, fsm).map(g => ({ code: g.code, name: shortName(g.fs.name).replace(/^[AB]\d\s+/, ''), group: g.fs.meta.group, ...funnel(subs.filter(s => s.code === g.code)) })).sort((a, b) => a.code.localeCompare(b.code))
   const days: any = {}
   for (const s of live) { const d = isoDay(s) || 'unknown'; const r = (days[d] ||= { d, n: 0 }); r.n++; r[s.code] = (r[s.code] || 0) + 1 }
   const byRegion: any = {}; live.forEach(s => inc(byRegion, s.region || 'unknown'))
@@ -636,7 +683,7 @@ app.get('/api/field', async (c) => {
     funnel: funnel(subs), by_form: byForm, daily: Object.values(days).sort((a: any, b: any) => a.d.localeCompare(b.d)), by_region: byRegion,
     first_date: dates[0] || null, last_date: dates[dates.length - 1] || null, last_submission: lastSub, last_sync: lastSync?.value || null,
     enumerators: enumSet.size, lgs_active: new Set(live.map(s => s.lg).filter(Boolean)).size, lgs_total: (LGS as any[]).length,
-    flags_open: fl, records_with_open_high: live.filter(s => openHigh(m.get(s.id))).length, live: live.length, tests: (await loadSubs(c, { all: true, raw: true })).filter((s: any) => s.field_status === 'test').length,
+    flags_open: fl, records_with_open_high: live.filter(s => openHigh(m.get(s.id))).length, live: live.length, tests: (await loadSubs(c, { all: true, raw: true, def: 'main' })).filter((s: any) => s.field_status === 'test').length,
   })
 })
 
@@ -668,12 +715,12 @@ app.get('/api/enumerators', async (c) => {
 })
 
 app.get('/api/interviews', async (c) => {
-  const subs = await loadSubs(c)
+  const subs = await loadSubs(c, { def: 'main' })
   const fsm = await formSchemas(c)
-  const { m, trs } = await flagMap(c)
+  const { m, trs } = await flagMap(c, 'all')
   const cc: any = {}; (await c.env.DB.prepare('SELECT submission_id sid,COUNT(*) n FROM codes GROUP BY submission_id').all()).results.forEach((r: any) => cc[r.sid] = r.n)
   return c.json({ items: subs.slice().reverse().map(s => { const f = (m.get(s.id) || []); return { id: s.id, lg: s.lg, label: whereLabel(s, fsm[s.form_uid]), form: s.code, form_name: shortName(fsm[s.form_uid]?.name || ''), region: s.region, grp: s.grp, affiliation: s.affiliation, date: s.interview_date, submitted: s.submitted_at, duration_sec: s.duration_sec, enumerator: s.enumerator_id, ekey: enumKey(s.enumerator_id),
-    consent: s.consent_interview, audio: s.audio_status, has_audio: !!s.audio_url, words: s.text_words, codes: cc[s.id] || 0, demo: !!s.is_demo, status: s.field_status || 'auto', flags: openHigh(f), flag_list: f.filter(x => !x.ack).map(x => x.k), tr_conf: trs[s.id]?.confidence ?? null } }) })
+    cohort: s.cohort, consent: s.consent_interview, audio: s.audio_status, has_audio: !!s.audio_url, words: s.text_words, codes: cc[s.id] || 0, demo: !!s.is_demo, status: s.field_status || 'auto', flags: openHigh(f), flag_list: f.filter(x => !x.ack).map(x => x.k), tr_conf: trs[s.id]?.confidence ?? null } }) })
 })
 app.get('/api/interview/:id', async (c) => {
   const id = Number(c.req.param('id'))
@@ -692,7 +739,7 @@ app.get('/api/interview/:id', async (c) => {
     consent: s.consent_interview, consent_audio: s.consent_audio, audio_status: s.audio_status, has_audio: !!s.audio_url, demo: !!s.is_demo, photos: s.photo_count, lat: s.lat, lon: s.lon,
     closed, texts, codes: codes.map((x: any) => ({ ...x, theme_label: THEME_BY_CODE[x.theme]?.label })),
     transcript: t ? { text: t.text, segments: J(t.segments, []), language: t.language, model: t.model, engine: t.engine, confidence: t.confidence, status: t.status, flags: J(t.flags, []), duration: t.duration, error: t.error } : null,
-    flags: (await flagMap(c)).m.get(id) || [], status: s.field_status || 'auto', note: s.field_note || '', ekey: enumKey(s.enumerator_id), info: FLAG_INFO,
+    flags: (await flagMap(c, 'all')).m.get(id) || [], status: s.field_status || 'auto', note: s.field_note || '', ekey: enumKey(s.enumerator_id), info: FLAG_INFO,
   })
 })
 
@@ -718,12 +765,12 @@ app.get('/api/export/codes.csv', async (c) => {
 app.get('/api/export/submissions.csv', async (c) => {
   const fsm = await formSchemas(c)
   const all = await loadSubs(c)
-  const count: any = {}; all.forEach(x => inc(count, x.form_uid))
+  const count: any = {}; all.forEach(x => inc(count, x.code))
   const uid = c.req.query('form') || Object.keys(count).sort((a, b) => count[b] - count[a])[0]
-  const fs = fsm[uid]; const subs = all.filter(x => x.form_uid === uid)
+  const fs = formGroups(c, fsm).find(g => g.code === uid)?.fs; const subs = all.filter(x => x.code === uid)
   const keys = (fs?.order || []).filter(k => fs.q[k] && ['select_one', 'select_multiple', 'integer', 'decimal', 'date'].includes(fs.q[k].t) && !QEXCL.has(k) && k !== 'interview_date')
-  const rows: any[][] = [['id', 'form', 'local_government', 'region', 'group', 'affiliation', 'interview_date', 'duration_min', 'enumerator', 'consent', 'audio_status', 'text_words', ...keys]]
-  subs.forEach(s => rows.push([s.id, fs?.meta?.code, s.lg ? lgLabel(s.lg) : '', s.region, s.grp, s.affiliation, s.interview_date, s.duration_sec ? Math.round(s.duration_sec / 6) / 10 : '', s.enumerator_id, s.consent_interview, s.audio_status, s.text_words,
+  const rows: any[][] = [['id', 'study_round', 'form', 'local_government', 'region', 'group', 'affiliation', 'interview_date', 'duration_min', 'enumerator', 'consent', 'audio_status', 'text_words', ...keys]]
+  subs.forEach(s => rows.push([s.id, s.cohort === 'pilot' ? 'pilot' : 'main', fs?.meta?.code, s.lg ? lgLabel(s.lg) : '', s.region, s.grp, s.affiliation, s.interview_date, s.duration_sec ? Math.round(s.duration_sec / 6) / 10 : '', s.enumerator_id, s.consent_interview, s.audio_status, s.text_words,
     ...keys.map(k => { const v = s.answers[k]; if (v == null) return ''; const l = fs.q[k].list; return l ? split(String(v)).map((x: string) => fs.ch[l]?.[x] || x).join('; ') : v })]))
   return new Response(csv(rows), { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="submissions_${fs?.meta?.code || 'form'}.csv"` } })
 })
@@ -819,10 +866,10 @@ app.get('/api/report', async (c) => {
   }))
 
   // evidence base
-  const formsOut = Object.values(fsm).map(f => {
-    const fsubs = allSubs.filter(s => s.form_uid === f.uid), fc = fsubs.filter(s => s.consent_interview !== 'no')
+  const formsOut = formGroups(c, fsm).map(g => { const f = g.fs
+    const fsubs = allSubs.filter(s => s.code === g.code), fc = fsubs.filter(s => s.consent_interview !== 'no')
     const a: any = {}; fsubs.forEach(s => inc(a, s.audio_status))
-    return { code: f.meta.code || '', name: shortName(f.name), group: GROUP_LABELS[f.meta.group] || f.meta.group || '', kind: f.kind, submissions: fsubs.length, consented: fc.length, declined: fsubs.length - fc.length, audio: a, words: fc.reduce((x, s) => x + (s.text_words || 0), 0), spoken_words: fc.reduce((x, s) => x + (trAll[s.id]?.status === 'done' ? trAll[s.id].words || 0 : 0), 0), awaiting: fc.filter(s => s.audio_url && ['pending', 'processing', 'failed'].includes(s.audio_status)).length }
+    return { code: g.code, pilot: fsubs.filter(s => s.cohort === 'pilot').length, name: shortName(f.name), group: GROUP_LABELS[f.meta.group] || f.meta.group || '', kind: f.kind, submissions: fsubs.length, consented: fc.length, declined: fsubs.length - fc.length, audio: a, words: fc.reduce((x, s) => x + (s.text_words || 0), 0), spoken_words: fc.reduce((x, s) => x + (trAll[s.id]?.status === 'done' ? trAll[s.id].words || 0 : 0), 0), awaiting: fc.filter(s => s.audio_url && ['pending', 'processing', 'failed'].includes(s.audio_status)).length }
   }).filter(f => f.submissions || true)
   const trList = Object.values<any>(trAll).filter(t => byId.has(t.submission_id))
   const lgSet = new Set(subs.map(s => s.lg).filter(Boolean))

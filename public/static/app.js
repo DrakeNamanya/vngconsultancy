@@ -5,7 +5,7 @@ const pct = (x, d = 0) => x == null ? '-' : (x * 100).toFixed(d) + '%'
 const fmt = n => n == null ? '-' : Number(n).toLocaleString('en-US', { maximumFractionDigits: 1 })
 const mins = s => s == null ? '-' : (s / 60).toFixed(1) + ' min'
 const mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
-const S = { cfg: null, tab: 'overview', f: { region: '', lg: '', grp: '' }, charts: [], key: localStorage.getItem('adminKey') || '' }
+const S = { cfg: null, tab: 'overview', f: { region: '', lg: '', grp: '', cohort: '' }, charts: [], key: localStorage.getItem('adminKey') || '' }
 const COL = { teal: '#1f877d', navy: '#142a46', gold: '#edb14b', blue: '#2f6fb5', red: '#b94d4d', green: '#3f8f55', purple: '#7a5bb5', grey: '#9aa8b8' }
 const POLCOL = { positive: COL.green, negative: COL.red, mixed: COL.gold, neutral: COL.grey }
 const DIMCOL = () => Object.fromEntries(S.cfg.dimensions.map(d => [d.id, d.color]))
@@ -58,7 +58,8 @@ async function init() {
   $('#f-region').onchange = e => { S.f.region = e.target.value; S.f.lg = ''; fillLg(); render() }
   $('#f-lg').onchange = e => { S.f.lg = e.target.value; render() }
   $('#f-grp').onchange = e => { S.f.grp = e.target.value; render() }
-  $('#btn-reset').onclick = () => { S.f = { region: '', lg: '', grp: '' }; ['f-region', 'f-lg', 'f-grp'].forEach(i => $('#' + i).value = ''); fillLg(); render() }
+  $('#f-cohort').onchange = e => { S.f.cohort = e.target.value; render() }
+  $('#btn-reset').onclick = () => { S.f = { region: '', lg: '', grp: '', cohort: '' }; ['f-region', 'f-lg', 'f-grp', 'f-cohort'].forEach(i => $('#' + i).value = ''); fillLg(); render() }
   $('#drawer-close').onclick = closeDrawer
   $('#drawer').onclick = e => { if (e.target.id === 'drawer') closeDrawer() }
   $('#tabs').innerHTML = TABS.map(([k, i, l]) => `<button data-t="${k}" class="${k === S.tab ? 'on' : ''}"><i class="fa-solid ${i}"></i>${l}</button>`).join('')
@@ -66,13 +67,18 @@ async function init() {
   if (location.hash.slice(1) && TABS.some(t => t[0] === location.hash.slice(1))) { S.tab = location.hash.slice(1); document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x.dataset.t === S.tab)) }
   render()
 }
+function roundNote() {
+  const c = S.cfg, r = S.f.cohort
+  const txt = r === 'pilot' ? 'Showing <b>pilot data only</b> (earlier separate forms).' : r === 'all' ? 'Showing <b>main study + pilot</b> together.' : r === 'main' ? 'Showing the <b>main study</b> (combined form).' : 'Field tracking shows the <b>main study</b> only.'
+  return `<div class="hint"><i class="fa-solid fa-layer-group"></i> ${txt} ${c.pilot_rows ? `${c.pilot_rows} pilot interview${c.pilot_rows === 1 ? '' : 's'} from the earlier forms are kept and used as an addition in the analysis tabs; they are not counted toward the 385 targets.` : ''}</div>`
+}
 function fillLg() {
   const list = S.cfg.lgs.filter(l => !S.f.region || l.region === S.f.region)
   $('#f-lg').innerHTML = '<option value="">All</option>' + list.map(l => `<option value="${l.code}">${l.label}</option>`).join('')
 }
 function syncInfo() {
   const c = S.cfg
-  $('#sync-info').innerHTML = `${c.real_rows} live submission${c.real_rows === 1 ? '' : 's'} &middot; last sync ${c.last_sync ? new Date(c.last_sync).toLocaleString() : 'never'}`
+  $('#sync-info').innerHTML = `<b>${c.main_rows ?? c.real_rows}</b> main-study submission${c.main_rows === 1 ? '' : 's'}${c.pilot_rows ? ` + ${c.pilot_rows} pilot` : ''} &middot; last sync ${c.last_sync ? new Date(c.last_sync).toLocaleString() : 'never'}`
 }
 async function render() {
   kill(); syncInfo()
@@ -261,8 +267,8 @@ VIEWS.pipeline = async (v) => {
   v.innerHTML = `<div class="grid g2">
   <div class="card"><h3><i class="fa-solid fa-cloud-arrow-down"></i> 1 &middot; Sync KoboToolbox</h3><div class="sub">Pulls new submissions from every connected form (data + audio links) and codes the open-ended text. Safe to re-run: existing records are skipped, and records deleted on Kobo are removed here.</div>
     <p class="mu">Connection: ${c.kobo_configured ? '<span class="pill good">token configured</span>' : '<span class="pill bad">KOBO_TOKEN missing</span>'} &middot; admin key ${c.admin_configured ? '<span class="pill good">set</span>' : '<span class="pill bad">INGEST_TOKEN missing</span>'}<br>Last sync: ${c.last_sync ? new Date(c.last_sync).toLocaleString() : 'never'} &middot; ${c.real_rows} live records</p>
-    <button id="b-sync"><i class="fa-solid fa-rotate"></i> Sync now</button> <button id="b-force" class="ghost">Re-import everything</button> <button id="b-recode" class="ghost">Re-run coding</button><div id="sync-out" class="mu" style="margin-top:8px"></div></div>
-  <div class="card" style="grid-column:1/-1"><h3><i class="fa-solid fa-list-check"></i> Connected KoboToolbox forms</h3><div class="sub">Each form is fetched with its own question set. Kobo count = submissions on the server; in dashboard = imported.</div><div class="tw"><table><thead><tr><th>Code</th><th>Form</th><th>Type</th><th>Kobo</th><th>In dashboard</th><th>With audio</th><th>Status</th></tr></thead><tbody>${fm.map(f => `<tr><td><span class="pill">${esc(f.code || '?')}</span></td><td>${esc(f.name)}<div class="mu" style="font-size:11px">${f.uid}</div></td><td>${f.kind.toUpperCase()}</td><td>${f.kobo_count ?? '-'}</td><td>${f.in_dashboard}</td><td>${f.with_audio}</td><td>${!f.synced ? '<span class="pill warn">not synced yet</span>' : f.kobo_count === 0 ? '<span class="pill">empty on Kobo</span>' : f.in_dashboard >= f.kobo_count ? '<span class="pill good">up to date</span>' : '<span class="pill warn">' + (f.kobo_count - f.in_dashboard) + ' to import</span>'}</td></tr>`).join('')}</tbody></table></div></div>
+    <button id="b-sync"><i class="fa-solid fa-rotate"></i> Sync now</button> <button id="b-force" class="ghost">Re-import everything</button> <label class="mu" style="margin-left:6px"><input type="checkbox" id="b-pilot"> include pilot forms</label> <button id="b-recode" class="ghost">Re-run coding</button><div id="sync-out" class="mu" style="margin-top:8px"></div></div>
+  <div class="card" style="grid-column:1/-1"><h3><i class="fa-solid fa-list-check"></i> Connected KoboToolbox forms</h3><div class="sub">The main study is the single combined form (split into A1&ndash;B2 by its tool selector). The seven earlier separate forms are pilot data: kept and used as an addition, never counted toward the 385 targets. Kobo count = submissions on the server; in dashboard = imported.</div><div class="tw"><table><thead><tr><th>Code</th><th>Study round</th><th>Form</th><th>Type</th><th>Kobo</th><th>In dashboard</th><th>With audio</th><th>Status</th></tr></thead><tbody>${fm.map(f => `<tr><td><span class="pill">${esc(f.code || '?')}</span></td><td>${f.cohort === 'pilot' ? '<span class="pill warn">Pilot (addition)</span>' : '<span class="pill good">Main study</span>'}</td><td>${esc(f.name)}<div class="mu" style="font-size:11px">${f.uid}</div></td><td>${f.kind.toUpperCase()}</td><td>${f.kobo_count ?? '-'}</td><td>${f.in_dashboard}</td><td>${f.with_audio}</td><td>${!f.synced ? '<span class="pill warn">not synced yet</span>' : f.kobo_count === 0 ? '<span class="pill">empty on Kobo</span>' : f.in_dashboard >= f.kobo_count ? '<span class="pill good">up to date</span>' : '<span class="pill warn">' + (f.kobo_count - f.in_dashboard) + ' to import</span>'}</td></tr>`).join('')}</tbody></table></div></div>
   <div class="card"><h3><i class="fa-solid fa-waveform-lines"></i> 2 &middot; Audio transcription</h3><div class="sub">Runs outside the dashboard: audio is too heavy for the edge runtime.</div>${audioBar(o.audio)}<div class="legend">${audioLegend(o.audio)}</div>
     <p style="font-size:12.5px">Runs on any computer with Python 3.9+ (about 4 GB RAM, or a GPU). Full instructions, live worker status and the priority queue are on the <a href="#transcription" id="to-tr"><b>Transcription</b> tab</a>.</p><pre>pip install faster-whisper numpy requests av
 curl -O ${location.origin}/worker.py
@@ -282,7 +288,7 @@ python worker.py --loop</pre>
 async function doSync(force) {
   const out = $('#sync-out'); let total = 0
   for (let i = 0; i < 80; i++) {
-    const r = await adminCall(`sync?limit=15${force ? '&force=1&offset=' + total : ''}`)
+    const r = await adminCall(`sync?limit=15${force ? '&force=1&offset=' + total : ''}${$('#b-pilot')?.checked ? '&pilot=1' : ''}`)
     if (r.error) { out.textContent = r.error; return }
     total += r.processed
     out.textContent = `Imported ${total} of ${r.kobo_total}${r.removed ? ', removed ' + r.removed + ' deleted on Kobo' : ''}${r.remaining ? ', ' + r.remaining + ' remaining' : ''}${r.errors?.length ? ' · ' + r.errors.join('; ') : ''}`

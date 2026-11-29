@@ -18,6 +18,7 @@ export const page = () => `<!doctype html>
   <label>Region <select id="f-region"><option value="">All</option></select></label>
   <label>Local government <select id="f-lg"><option value="">All</option></select></label>
   <label>Respondent group <select id="f-grp"><option value="">All</option><option value="lg_official">LG officials (A1)</option><option value="lg_political_enforcement">Town Clerk, Mayor, Police (A2)</option><option value="street_vendor_not_relocated">Vendors not relocated (A3)</option><option value="national">National stakeholders (A4)</option><option value="market_administrator">Market administrators (A5)</option><option value="fgd_informal_traders">FGD 1: informal vendors (B1)</option><option value="fgd_formal_traders">FGD 2: formal traders (B2)</option></select></label>
+  <label>Study round <select id="f-cohort"><option value="">Automatic (by tab)</option><option value="main">Main study (combined form)</option><option value="pilot">Pilot only</option><option value="all">Main + pilot</option></select></label>
   <button id="btn-reset" class="ghost"><i class="fa-solid fa-rotate-left"></i> Reset</button>
 </nav>
 <nav id="tabs"></nav>

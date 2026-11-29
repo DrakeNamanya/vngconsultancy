@@ -25,7 +25,7 @@ VIEWS.overview = async (v) => {
   const days = f.daily.filter(d => d.d !== 'unknown')
   const codes = [...new Set(f.daily.flatMap(d => Object.keys(d).filter(k => !['d', 'n'].includes(k))))].sort()
   const FC = { A1: COL.teal, A2: COL.blue, A3: COL.gold, A4: COL.purple, A5: '#6b8e23', B1: COL.red, B2: '#d9822b' }
-  v.innerHTML = `
+  v.innerHTML = roundNote() + `
   <div class="kpis">
     ${kpi(`${c.achieved}<small>/${c.target_total}</small>`, 'Forms toward target', `${pct(c.pct, 1)} complete &middot; ${f.live} live submissions received${f.tests ? ' &middot; ' + f.tests + ' test excluded' : ''}`)}
     ${kpi(`${f.lgs_active}/${f.lgs_total}`, 'Local governments with data', c.unassigned ? `${c.unassigned} submission${c.unassigned === 1 ? '' : 's'} with no LG set` : 'every submission has an LG', 'navy')}
@@ -174,7 +174,7 @@ VIEWS.interviews = async (v) => {
     const f = $('#i-form').value, a = $('#i-aud').value, s = $('#i-st').value, q = $('#i-q').value.toLowerCase()
     const rows = r.items.filter(x => (!f || x.form === f) && (!a || x.audio === a) && (!s || (s === 'open' ? x.flags > 0 : x.status === s)) && (!q || (x.label + ' ' + (x.enumerator || '') + ' ' + x.id + ' ' + (x.affiliation || '')).toLowerCase().includes(q)))
     $('#i-n').textContent = rows.length + ' submissions'
-    $('#i-body').innerHTML = rows.map(x => `<tr class="click" data-i="${x.id}"><td>${x.id}</td><td><span class="pill" title="${esc(x.form_name || '')}">${esc(x.form || '')}</span></td><td><b>${esc(x.label)}</b>${x.affiliation && x.affiliation !== x.label && x.form === 'A2' ? `<div class="mu" style="font-size:11px">${esc(x.affiliation)}</div>` : ''}</td><td>${fmtDay(x.date)}</td><td>${x.duration_sec ? Math.round(x.duration_sec / 60) : '-'}</td><td>${esc(x.enumerator || '-')}</td><td>${x.words}</td><td>${x.codes}</td>
+    $('#i-body').innerHTML = rows.map(x => `<tr class="click" data-i="${x.id}"><td>${x.id}</td><td><span class="pill" title="${esc(x.form_name || '')}">${esc(x.form || '')}</span>${x.cohort === 'pilot' ? ' <span class="pill warn" title="Pilot data from the earlier separate forms">pilot</span>' : ''}</td><td><b>${esc(x.label)}</b>${x.affiliation && x.affiliation !== x.label && x.form === 'A2' ? `<div class="mu" style="font-size:11px">${esc(x.affiliation)}</div>` : ''}</td><td>${fmtDay(x.date)}</td><td>${x.duration_sec ? Math.round(x.duration_sec / 60) : '-'}</td><td>${esc(x.enumerator || '-')}</td><td>${x.words}</td><td>${x.codes}</td>
       <td><span class="pill" style="background:${AUD[x.audio]?.[1] || '#eee'}22;color:${AUD[x.audio]?.[1] || '#555'}">${x.consent === 'no' ? 'declined interview' : (AUD[x.audio]?.[0] || x.audio)}</span></td>
       <td>${x.status !== 'auto' ? `<span class="pill ${ST[x.status][1]}">${ST[x.status][0]}</span> ` : ''}${x.flags ? `<span class="pill bad" title="${esc(x.flag_list.map(k => FI(k).label).join(', '))}">${x.flags} serious</span>` : ''}</td></tr>`).join('')
     $('#i-body').querySelectorAll('tr').forEach(tr => tr.onclick = () => showInterview(+tr.dataset.i))
