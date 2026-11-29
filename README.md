@@ -52,18 +52,26 @@ Targets, minimum plausible session lengths and all error thresholds are in **`sr
 
 Marking a record **Valid** keeps its flags but they stop counting as problems. **Test** removes it (and its codes) from every count and analysis; it can be restored. Flags are computed on the fly, so changing a threshold takes effect immediately.
 
-## Connected forms (`wrangler.jsonc` -> `KOBO_FORMS`)
-| Code | Group (`respondent_group`) | Kobo asset uid |
-|---|---|---|
-| A1 | `lg_official` | a5aXBd4dw3GdBiCcKUqA8r |
-| A2 | `lg_political_enforcement` | awyYY28KeHFw38t63gpN4i |
-| A3 | `street_vendor_not_relocated` | aDxyhLChCpyAaF4bWkBxGr |
-| A4 | `national` | aCAksSTdaXM67vhVNUFu9A |
-| A5 | `market_administrator` | aVjETFsNkaWuA5k9e8pu4R |
-| B1 | `fgd_informal_traders` | aoJ4xmsMP2TVpjZz7NbRwa |
-| B2 | `fgd_formal_traders` | a6DZWSJjxRZLt4AKiJdU2b |
+## Connected forms: one combined form (main study) + pilot forms
+**Main study** = the single combined KoboToolbox form "Trade Order Study - All Tools" (asset `af7CcAFYdq8ZpGSSvJHpaB`), configured as `KOBO_FORMS: "af7CcAFYdq8ZpGSSvJHpaB:all"`. At sync each submission is routed by its tool selector (`g_select/tool`) into a virtual form `asset#CODE`, so all per-form logic (targets, codebook, flags) keeps working:
 
-Form metadata (`form_code`, `respondent_group`) comes from hidden calculate fields in each Kobo form. Question labels and choices are stored in D1 at sync.
+| Tool | Code | Group (`respondent_group`) |
+|---|---|---|
+| la | A1 | `lg_official` |
+| tc | A2 | `lg_political_enforcement` |
+| sv | A3 | `street_vendor_not_relocated` |
+| nat | A4 | `national` |
+| ma | A5 | `market_administrator` |
+| fgd1 | B1 | `fgd_informal_traders` |
+| fgd2 | B2 | `fgd_formal_traders` |
+
+Question names in the combined form are the old names with a `<tool>_` prefix; the prefix is stripped on import. Shared fields (`interview_audio`, `interview_gps`, `all_*`) are used as fallbacks.
+
+**Pilot data** = the seven earlier separate forms (`KOBO_PILOT_FORMS`). They are kept, never deleted, and used as an addition:
+- Field tracking (overview, coverage vs the 385 targets, enumerators, errors, map) defaults to the **main study only**.
+- Analysis (themes, evidence, LG comparison, closed questions, triangulation, report, exports) defaults to **main + pilot**; pilot rows carry a `pilot` pill and a `study_round` CSV column.
+- Override with `?cohort=main|pilot|all` or the "Study round" filter in the header.
+- Pilot forms are only re-synced when "include pilot forms" is ticked on the Pipeline tab (`POST /api/sync?pilot=1`).
 
 ## Deploy to Cloudflare (Workers, connected to GitHub)
 
