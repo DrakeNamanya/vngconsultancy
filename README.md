@@ -73,6 +73,14 @@ Question names in the combined form are the old names with a `<tool>_` prefix; t
 - Override with `?cohort=main|pilot|all` or the "Study round" filter in the header.
 - Pilot forms are only re-synced when "include pilot forms" is ticked on the Pipeline tab (`POST /api/sync?pilot=1`).
 
+## Coding, quotes and comparison (report quality)
+- **Codebook**: 29 themes in the 7 dimensions of the Inception Report (Table 2). Added this round: Staff capacity & training, Market infrastructure & amenities, Digital revenue & records systems. Over-broad cues were tightened (`pay`, `should`, `act`, `building`, `receipts`) and field-level mappings for digital/infrastructure questions were corrected.
+- **Tone**: rule-based, now negation-aware ("not informed" reads negative, "no corruption" reads positive). It is a screening aid, not a verdict.
+- **Quotes** (`pickQuotes` in `src/api.ts`): each candidate is scored for completeness, theme relevance, reasoning words and length; a theme never uses two passages from one interview; different LGs are preferred; trader-side voice and both positive and critical tones are included when they exist. List numbering is stripped; names and phone numbers are masked.
+- **Within-theme comparison** (`/api/themes` -> `compare`, shown in the report under each theme): share of interviews raising the theme by respondent group (A1-B2), LG type and region, with a tone bar. Groups under 3 interviews are flagged.
+- **Method section** of the report follows the APA JARS-Qual guidance (Levitt, 2020): design, analytic approach, quote selection, trustworthiness measures in place, and what the analyst still has to do (human check of a sample of codes, second coder, reflexive notes, negative-case review, respondent validation).
+- Coding is rule-based, not a trained model. After changing the codebook run `Pipeline -> Re-run coding` (or `POST /api/recode`).
+
 ## Deploy to Cloudflare (Workers, connected to GitHub)
 
 `wrangler.jsonc` is set up for a **Workers** project (`main: dist/_worker.js`, static files from `public/` via the `ASSETS` binding). Cloudflare's default deploy command `npx wrangler deploy` works as is.

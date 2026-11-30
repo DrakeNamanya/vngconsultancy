@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { Env, forms, pilotForms, fetchAsset, fetchAllData, normalise, buildSchema, buildModuleSchema, koboHeaders, MODULES, moduleOf } from './kobo'
-import { THEMES, THEME_BY_CODE, DIMENSIONS, OBJECTIVES, codeItems, emergentTerms, SKIP_TEXT, anonymise } from './codebook'
+import { THEMES, THEME_BY_CODE, DIMENSIONS, OBJECTIVES, codeItems, emergentTerms, SKIP_TEXT, anonymise, themeHits } from './codebook'
 import SCHEMA from './schema.json'
 import LGS from './lgs.json'
 import LIT from './literature.json'
@@ -435,8 +435,17 @@ async function themeStats(c: any) {
   const subs = await loadSubs(c, { consented: true })
   const nOff = subs.filter(s => side(s.grp) === 'official').length, nTrd = subs.filter(s => side(s.grp) === 'trader').length
   const m: any = {}
+  const subBy = new Map<number, any>(subs.map((x: any) => [x.id, x]))
+  const catOf = (x: any) => x?.lg_category || LG_BY[x?.lg]?.cat || ''
+  const denom: any = { form: {}, cat: {}, region: {} }
+  subs.forEach((x: any) => { inc(denom.form, x.code); inc(denom.cat, catOf(x)); inc(denom.region, x.region) })
   for (const r of results as any[]) {
-    const t = (m[r.theme] ||= { theme: r.theme, subs: new Set(), off: new Set(), trd: new Set(), pol: {}, ev: {}, lgs: new Set(), audio: 0, text: 0, n: 0 })
+    const t = (m[r.theme] ||= { theme: r.theme, subs: new Set(), off: new Set(), trd: new Set(), pol: {}, ev: {}, lgs: new Set(), audio: 0, text: 0, n: 0, cmp: { form: {}, cat: {}, region: {} } })
+    const sb = subBy.get(r.sid)
+    if (sb) for (const [dim, key] of [['form', sb.code], ['cat', catOf(sb)], ['region', sb.region]] as const) {
+      if (!key) continue
+      const cell = (t.cmp[dim][key] ||= { subs: new Set(), pol: {} }); cell.subs.add(r.sid); inc(cell.pol, r.polarity)
+    }
     t.n++; t.subs.add(r.sid); (side(r.grp) === 'trader' ? t.trd : t.off).add(r.sid); inc(t.pol, r.polarity); inc(t.ev, r.evidence); t.lgs.add(r.lg)
     r.source === 'audio' ? t.audio++ : t.text++
   }
@@ -444,7 +453,8 @@ async function themeStats(c: any) {
     const meta = THEME_BY_CODE[t.theme]
     const pOff = nOff ? t.off.size / nOff : 0, pTrd = nTrd ? t.trd.size / nTrd : 0
     return { theme: t.theme, label: meta.label, dimension: meta.dim, interviews: t.subs.size, pct: subs.length ? t.subs.size / subs.length : 0, officials: t.off.size, traders: t.trd.size,
-      pct_off: pOff, pct_trd: pTrd, divergence: pOff - pTrd, polarity: t.pol, evidence: t.ev, lgs: t.lgs.size, mentions: t.n, from_audio: t.audio, from_text: t.text }
+      pct_off: pOff, pct_trd: pTrd, divergence: pOff - pTrd, polarity: t.pol, evidence: t.ev, lgs: t.lgs.size, mentions: t.n, from_audio: t.audio, from_text: t.text,
+      compare: Object.fromEntries(['form', 'cat', 'region'].map(dim => [dim, Object.entries<any>(t.cmp[dim]).map(([k, v]) => ({ key: k, n: v.subs.size, of: denom[dim][k] || 0, pct: denom[dim][k] ? v.subs.size / denom[dim][k] : 0, polarity: v.pol })).sort((a, b) => b.pct - a.pct)])) }
   }).sort((a, b) => b.interviews - a.interviews)
   const dims = DIMENSIONS.map(d => ({ ...d, interviews: new Set((results as any[]).filter(r => r.dimension === d.id).map(r => r.sid)).size, mentions: (results as any[]).filter(r => r.dimension === d.id).length }))
   const ev: any = {}, pol: any = {}; (results as any[]).forEach(r => { inc(ev, r.evidence); inc(pol, r.polarity) })
@@ -803,17 +813,45 @@ app.get('/api/map', async (c) => {
 const refOf = (fsm: Record<string, FS>, s: any) => `${fsm[s.form_uid]?.meta?.code || 'X'}-${s.id}`
 const P = (n: number, d: number) => d ? Math.round(100 * n / d) + '%' : '0%'
 
+// Quote quality: a quote must read as a complete thought, speak to the theme, and the set should span
+// different interviews, local governments and both tones, so the report shows convergence AND divergence.
+const GENERIC = /^(?:yes|no|none|n\/a|nothing|not sure|okay|ok|fine)\b/i
+function quoteScore(r: any, byId: Map<number, any>): number {
+  const t = String(r.excerpt || '').trim(); const L = t.length
+  if (L < 60 || GENERIC.test(t)) return -1
+  let sc = 0
+  sc += L >= 140 && L <= 380 ? 3 : L >= 90 && L <= 420 ? 2 : 1
+  if (/^[A-Z"']/.test(t)) sc += 1
+  if (/[.!?"']$/.test(t)) sc += 1
+  sc += Math.min(3, themeHits(r.theme, t))
+  if (/\b(because|since|so that|for example|for instance|which|when|after|before|but|however)\b/i.test(t)) sc += 1.5
+  if (/\d/.test(t) || /\b(ugx|shillings|percent|%|market|street|council|vendors?|traders?)\b/i.test(t)) sc += 0.5
+  if (r.source === 'audio') sc += 0.5
+  if (/^[-•*]/.test(t) || (t.match(/\s-\s/g) || []).length > 3) sc -= 1.5
+  return sc
+}
 function pickQuotes(list: any[], byId: Map<number, any>, n = 4) {
   const key = (r: any) => r.excerpt.slice(0, 60).toLowerCase()
-  const score = (r: any) => { const L = r.excerpt.length; return (L >= 120 && L <= 420 ? 2 : L >= 70 ? 1 : 0) }
-  const sorted = list.filter(r => r.excerpt.length >= 50).sort((a, b) => score(b) - score(a) || b.excerpt.length - a.excerpt.length)
-  const out: any[] = [], subs = new Set<number>(), seen = new Set<string>()
-  const take = (r: any) => { out.push(r); subs.add(r.sid); seen.add(key(r)) }
-  for (const r of sorted) { if (out.length >= n) break; if (!subs.has(r.sid) && !seen.has(key(r))) take(r) }
+  const sorted = list.map(r => ({ r, sc: quoteScore(r, byId) })).filter(x => x.sc >= 3).sort((a, b) => b.sc - a.sc).map(x => x.r)
+  const out: any[] = [], subs = new Set<number>(), seen = new Set<string>(), lgs = new Set<string>()
+  const take = (r: any) => { out.push(r); subs.add(r.sid); seen.add(key(r)); lgs.add(byId.get(r.sid)?.lg || '') }
+  const free = (r: any) => !subs.has(r.sid) && !seen.has(key(r))
+  // 1st pass: best passage from different interviews, preferring a new LG each time
+  for (const r of sorted) { if (out.length >= n) break; if (free(r) && !lgs.has(byId.get(r.sid)?.lg || '')) take(r) }
+  for (const r of sorted) { if (out.length >= n) break; if (free(r)) take(r) }
   // make sure the trader-side voice is present when it exists
-  if (out.length && !out.some(r => side(byId.get(r.sid)?.grp) === 'trader')) {
-    const t = sorted.find(r => side(byId.get(r.sid)?.grp) === 'trader' && !seen.has(key(r)))
-    if (t) out[out.length - 1] = t
+  const swap = (pred: (r: any) => boolean) => {
+    if (!out.length || out.some(pred)) return
+    const dropped = out[out.length - 1]
+    const t = sorted.find(r => pred(r) && !seen.has(key(r)) && (!subs.has(r.sid) || r.sid === dropped.sid))
+    if (t) { subs.delete(dropped.sid); out[out.length - 1] = t; subs.add(t.sid); seen.add(key(t)) }
+  }
+  swap(r => side(byId.get(r.sid)?.grp) === 'trader')
+  // contrast: if the theme has both tones, show both
+  const tones = new Set(sorted.map(r => r.polarity))
+  if (tones.has('positive') && tones.has('negative')) {
+    if (!out.some(r => r.polarity === 'negative')) swap(r => r.polarity === 'negative' && out.length > 1)
+    if (!out.some(r => r.polarity === 'positive')) { const t = sorted.find(r => r.polarity === 'positive' && !seen.has(key(r)) && !subs.has(r.sid)); if (t && out.length > 2) { subs.delete(out[out.length - 2].sid); out[out.length - 2] = t; subs.add(t.sid); seen.add(key(t)) } }
   }
   return out
 }
@@ -847,9 +885,10 @@ app.get('/api/report', async (c) => {
   const trAll: any = {}; (await c.env.DB.prepare(`SELECT submission_id,status,flags,confidence,duration,model,LENGTH(TRIM(COALESCE(text,'')))-LENGTH(REPLACE(TRIM(COALESCE(text,'')),' ',''))+1 AS words FROM transcripts`).all()).results.forEach((t: any) => trAll[t.submission_id] = t)
   const nAll = subs.length, nOff = th.n_off, nTrd = th.n_trd
 
+  const tidy = (t: string) => String(t || '').replace(/^\s*(?:\(?\d{1,2}[.)]|[-•*])\s+/, '').replace(/\s+\d{1,2}\.\s*(?=[A-Z])/g, ' ').trim()
   const quote = (r: any) => {
     const s = byId.get(r.sid)
-    return { text: r.excerpt, ref: s ? refOf(fsm, s) : String(r.sid), sid: r.sid, source: r.source === 'audio' ? 'audio' : 'typed', q: r.source.startsWith('field:') ? qlabel(fsm[s?.form_uid], r.source.slice(6)) : 'Audio transcript', t: r.seg_start, group: GROUP_LABELS[s?.grp] || s?.grp || '', where: s ? whereLabel(s, fsm[s.form_uid]) : '', evidence: r.evidence, polarity: r.polarity }
+    return { text: tidy(r.excerpt), ref: s ? refOf(fsm, s) : String(r.sid), sid: r.sid, source: r.source === 'audio' ? 'audio' : 'typed', q: r.source.startsWith('field:') ? qlabel(fsm[s?.form_uid], r.source.slice(6)) : 'Audio transcript', t: r.seg_start, group: GROUP_LABELS[s?.grp] || s?.grp || '', where: s ? whereLabel(s, fsm[s.form_uid]) : '', evidence: r.evidence, polarity: r.polarity }
   }
   const themeBy: Record<string, any> = Object.fromEntries(th.themes.map((t: any) => [t.theme, t]))
   const objectives = OBJECTIVES.map(o => ({
@@ -907,7 +946,7 @@ app.get('/api/report', async (c) => {
   const grpCount: any = {}; subs.forEach(s => inc(grpCount, GROUP_LABELS[s.grp] || s.grp))
   return c.json({
     generated: new Date().toISOString(), scope: { region: c.req.query('region') || '', lg: c.req.query('lg') || '', grp: c.req.query('grp') || '' },
-    n: nAll, n_officials: nOff, n_traders: nTrd, group_counts: grpCount, executive: exec, caveats, forms: formsOut, coverage,
+    n: nAll, codebook_n: THEMES.length, n_officials: nOff, n_traders: nTrd, group_counts: grpCount, executive: exec, caveats, forms: formsOut, coverage,
     charts: { themes: ranked.slice(0, 12).map(t => ({ label: t.label, interviews: t.interviews, pct: t.pct, off: t.pct_off, trd: t.pct_trd, dim: t.dimension })), dimensions: th.dimensions.map((d: any) => ({ label: d.label, color: d.color, interviews: d.interviews, mentions: d.mentions })), polarity: th.polarity, evidence: th.evidence },
     objectives, emergent: em.terms.slice(0, 20), references: refs, sources, objectives_labels: OBJECTIVES,
   })

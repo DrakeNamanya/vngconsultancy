@@ -1,4 +1,22 @@
 /* Report view: synthesises typed answers + audio transcripts into a themed report (charts, quotes, references) */
+const CATL = { city: 'Cities', municipality: 'Municipalities', town_council: 'Town councils' }
+const toneBar = p => { const t = Object.values(p || {}).reduce((a, b) => a + b, 0); if (!t) return ''; const g = k => Math.round(100 * ((p || {})[k] || 0) / t); return `<span class="tonebar" title="positive ${g('positive')}% · negative ${g('negative')}% · mixed ${g('mixed')}% · neutral ${g('neutral')}%"><i style="width:${g('positive')}%;background:#3f8f55"></i><i style="width:${g('mixed')}%;background:#edb14b"></i><i style="width:${g('negative')}%;background:#b94d4d"></i><i style="width:${g('neutral')}%;background:#cfd6de"></i></span>` }
+// Within-theme comparison: who raised this theme, by respondent group, LG category and region
+function cmpHtml(t, r) {
+  if (!t.compare || t.interviews < 3) return ''
+  const gl = Object.fromEntries(r.forms.map(f => [f.code, f.code + ' ' + f.group]))
+  const rl = (window.S && S.cfg && S.cfg.regions) || {}
+  const dims = [['form', 'Respondent group', k => gl[k] || k], ['cat', 'Type of local government', k => CATL[k] || k], ['region', 'Region', k => rl[k] || k]]
+  const rows = dims.map(([d, title, lab]) => {
+    const cells = (t.compare[d] || []).filter(c => c.of > 0)
+    if (cells.length < 2) return ''
+    const solid = cells.filter(c => c.of >= 3)
+    let line = ''
+    if (solid.length >= 2) { const hi = solid[0], lo = solid[solid.length - 1]; if (hi.pct - lo.pct >= 0.2) line = `<div class="cmpnote">Raised most in <b>${esc(lab(hi.key))}</b> (${hi.n}/${hi.of}, ${Math.round(hi.pct * 100)}%) and least in <b>${esc(lab(lo.key))}</b> (${lo.n}/${lo.of}, ${Math.round(lo.pct * 100)}%).</div>`; else line = `<div class="cmpnote">Raised at similar rates across groups (${Math.round(lo.pct * 100)}&ndash;${Math.round(hi.pct * 100)}%).</div>` }
+    return `<tr class="cmphead"><td colspan="4">${title}</td></tr>` + cells.map(c => `<tr><td>${esc(lab(c.key))}</td><td>${c.n}/${c.of}${c.of < 3 ? ' <span class="mu" title="fewer than 3 interviews">*</span>' : ''}</td><td>${Math.round(c.pct * 100)}%</td><td>${toneBar(c.polarity)}</td></tr>`).join('') + (line ? `<tr><td colspan="4">${line}</td></tr>` : '')
+  }).join('')
+  return rows ? `<details class="cmp"><summary>Compare within this theme</summary><table class="cmptable"><thead><tr><th></th><th>Interviews</th><th>Share</th><th>Tone of passages</th></tr></thead><tbody>${rows}</tbody></table><div class="mu" style="font-size:11px">Share = interviews in that group raising the theme. * base under 3 interviews, read with caution. Tone bars: green positive, amber mixed, red negative, grey neutral (screening aid).</div></details>` : ''
+}
 const rq = t => `<blockquote>&ldquo;${esc(t.text)}&rdquo;<span class="src"><a class="ref" data-i="${t.sid}">[${esc(t.ref)}]</a> &middot; ${esc(t.where)} &middot; ${esc(t.group)} &middot; ${t.source === 'audio' ? `<i class="fa-solid fa-microphone"></i> audio${t.t != null ? ' @' + mmss(t.t) : ''}` : '<i class="fa-solid fa-keyboard"></i> typed'} &middot; <i>${esc(t.q)}</i> &middot; ${esc(t.evidence)}, ${esc(t.polarity)}</span></blockquote>`
 const litRefs = (nums, refs) => nums.length ? `<div class="lit">Related literature (Inception Report refs.): ${nums.map(n => `<a class="ref lit-ref" href="#ref-${n}">[${n}]</a>`).join(' ')}</div>` : ''
 
@@ -22,8 +40,13 @@ function reportHTML(r, ap, opt) {
     <div class="chartbox"><canvas id="rc-forms" height="110"></canvas><div class="figcap">Figure 1. Consented interviews by form (A1-A4 key informants, B1 focus group).</div></div>`)
 
   // 2 method + limitations
-  sec.push(`<h2>2. Method and limitations</h2>
-    <p>Typed answers and transcripts are split into passages and matched against a 26-theme codebook in seven dimensions taken from the Inception Report (Table 2), each mapped to ToR objectives O1&ndash;O4. Every passage gets an <b>evidence label</b> (documented, observed, reported, inferred) and a rule-based tone. Interviewer summaries are labelled <i>inferred</i> and are not used as quotes. Transcripts that fail automatic quality checks stay out of the themes until a person accepts them.</p>
+  sec.push(`<h2>2. Method, rigour and limitations</h2>
+    <p><b>Design.</b> Mixed-methods comparative case study (Inception Report, sections 4 and 8.3). This report covers the qualitative strand: interview and focus-group answers captured in KoboCollect, plus audio recordings converted to text.</p>
+    <p><b>Analytic approach.</b> Deductive-then-inductive thematic coding. Typed answers and transcripts are split into passages and matched against a ${r.codebook_n}-theme codebook in seven dimensions taken from the Inception Report (Table 2), each mapped to ToR objectives O1&ndash;O4. Frequent words that no theme captures are listed in section 5 as candidates for new themes (the inductive step). Each coded passage carries an <b>evidence label</b> (documented, observed, reported, inferred) and a rule-based tone that takes negation into account (&ldquo;not informed&rdquo; is read as negative). Interviewer summaries are labelled <i>inferred</i> and are never used as quotes.</p>
+    <p><b>Quotes.</b> Quotes are chosen automatically for completeness, relevance to the theme, and spread: one passage per interview, preferring different local governments, with trader-side voices and both positive and critical tones included where they exist. Names, phone numbers and e-mail addresses are masked. Wording is as typed or transcribed, so spelling is unedited.</p>
+    <p><b>Comparison.</b> Under each theme, &ldquo;Compare within this theme&rdquo; shows how often the theme was raised by respondent group, type of local government and region, and the tone of the passages, so convergence and divergence are visible. Groups with fewer than three interviews are flagged and should not be over-read.</p>
+    <p><b>Trustworthiness measures in place.</b> Triangulation across respondent groups (officials, traders, national stakeholders) and between typed notes and audio; every quote links to its source interview; the audit trail is the Appendices (all typed answers, all transcripts) and the coded-evidence export; low-quality transcripts are held out until a person accepts them. <b>Still to do by the analyst</b> (not done by the software): human verification of a sample of codes, a second coder or peer debrief, reflexive notes on researcher assumptions, negative-case review, and validation of findings with respondents or VNG/SDLG.</p>
+    <p><b>Limitations of this draft.</b></p>
     <ul>${r.caveats.map(c => `<li>${esc(c)}</li>`).join('')}</ul>`)
 
   // 3 overall findings
@@ -42,7 +65,7 @@ function reportHTML(r, ap, opt) {
       const raised = d.themes.filter(t => t.interviews)
       const quiet = d.themes.filter(t => !t.interviews)
       return `<h4 style="border-left:4px solid ${d.color};padding-left:8px">${esc(d.label)} <span class="mu" style="font-weight:400">&middot; ${d.interviews} interview${d.interviews === 1 ? '' : 's'}, ${d.mentions} coded passages</span></h4>` +
-        (raised.length ? raised.map(t => `<div class="rpt-sec"><b>${esc(t.label)}</b><p style="margin:3px 0">${esc(t.narrative)}</p>${t.quotes.map(rq).join('') || '<p class="thin">No quotable passage (coded from structured fields only).</p>'}${litRefs(t.lit, r.references)}</div>`).join('') : '<p class="thin">No theme in this dimension has been raised yet.</p>') +
+        (raised.length ? raised.map(t => `<div class="rpt-sec"><b>${esc(t.label)}</b><p style="margin:3px 0">${esc(t.narrative)}</p>${t.quotes.map(rq).join('') || '<p class="thin">No quotable passage (coded from structured fields only).</p>'}${cmpHtml(t, r)}${litRefs(t.lit, r.references)}</div>`).join('') : '<p class="thin">No theme in this dimension has been raised yet.</p>') +
         (quiet.length ? `<p class="thin">Not yet raised: ${quiet.map(t => esc(t.label)).join('; ')}.</p>` : '')
     }).join('')
   }).join('')
