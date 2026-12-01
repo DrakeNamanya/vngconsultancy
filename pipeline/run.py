@@ -16,15 +16,24 @@ What it does
   4. runs quality gates. Unreliable transcripts go to 'review' and are NOT coded until a person accepts them
   5. posts transcript + confidence + flags, and a heartbeat every ~20 s so the dashboard can show progress
 
-Device: a CUDA GPU is used automatically (model large-v3-turbo, float16). Otherwise CPU (model small, int8).
+Engines
+  local (default)  faster-whisper on this machine. A CUDA GPU is used automatically (large-v3-turbo, float16); otherwise CPU (small, int8).
+  cloudflare       Whisper large-v3-turbo on Cloudflare Workers AI (about $0.0005 per audio minute). Needs only a small machine:
+                     export CF_ACCOUNT_ID=...  CF_API_TOKEN=...      (token permission: Workers AI Read)
+                     python worker.py --engine cloudflare --check     # test credentials, costs a fraction of a cent
+                     python worker.py --engine cloudflare --loop      # transcribe, 4 pieces in parallel
+                   The recording is cut into 5-minute pieces at quiet moments and sent to Cloudflare; the audio leaves this machine.
 Flags raised: repetition, low_confidence, little_speech, uncertain_language, very_short_audio, damaged_audio
 """
-import argparse, collections, math, os, platform, re, socket, sys, tempfile, threading, time, zlib
+import argparse, base64, collections, io, math, os, platform, re, socket, sys, tempfile, threading, time, types, zlib
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import requests
 
 SR = 16000
-VERSION = "2"
+VERSION = "3"
+CF_MODEL = "@cf/openai/whisper-large-v3-turbo"
+CF_PRICE_PER_MIN = 0.000513      # USD per audio minute (Cloudflare Workers AI price list)
 
 
 # ---------------------------------------------------------------- network helpers
@@ -58,7 +67,8 @@ class Audio:
         self.bad = 0
         self.bad_s = 0.0
 
-    def chunks(self):
+    def chunks(self, smart=False):
+        """smart=True cuts each piece at the quietest moment in the last 6 s, so words are not split between pieces."""
         av = self.av
         rs = av.AudioResampler(format="s16", layout="mono", rate=SR)
         buf, n = [], 0
@@ -77,9 +87,14 @@ class Audio:
             for a in parts:
                 buf.append(a)
                 n += len(a)
-            while n >= self.chunk:
+            while n >= self.chunk + (6 * SR if smart else 0):
                 arr = np.concatenate(buf)
-                out, rest = arr[:self.chunk], arr[self.chunk:]
+                cut = self.chunk
+                if smart:
+                    lo, w = self.chunk - 6 * SR, int(0.4 * SR)
+                    cs = np.cumsum(np.insert(np.abs(arr[lo:self.chunk].astype(np.float32)), 0, 0.0))
+                    cut = lo + int(np.argmin(cs[w:] - cs[:-w])) + w // 2
+                out, rest = arr[:cut], arr[cut:]
                 buf, n = [rest], len(rest)
                 yield out.astype(np.float32) / 32768.0
         try:
@@ -168,6 +183,116 @@ def transcribe(model, path, a, lang, prog):
     return segs, info, offset, audio
 
 
+# ---------------------------------------------------------------- Cloudflare Workers AI engine
+def encode_mp3(chunk):
+    """float32 16 kHz mono -> small mono MP3 (about 1.2 MB per 5 minutes)."""
+    import av
+    pcm = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
+    bio = io.BytesIO()
+    out = av.open(bio, "w", format="mp3")
+    st = out.add_stream("libmp3lame", rate=SR)
+    st.bit_rate = 32000
+    step = SR * 2
+    for i in range(0, len(pcm), step):
+        fr = av.AudioFrame.from_ndarray(pcm[i:i + step].reshape(1, -1), format="s16", layout="mono")
+        fr.sample_rate = SR
+        out.mux(st.encode(fr))
+    out.mux(st.encode(None))
+    out.close()
+    return bio.getvalue()
+
+
+def cf_run(a, mp3, lang):
+    """One Whisper call on Cloudflare. Retries rate limits and server errors; never prints the token."""
+    url = f"{a.cf_base}/accounts/{a.cf_account}/ai/run/{CF_MODEL}"
+    body = {"audio": base64.b64encode(mp3).decode(), "task": "transcribe", "vad_filter": True,
+            "condition_on_previous_text": False, "beam_size": 5}
+    if lang:
+        body["language"] = lang
+    if a.hotwords:
+        body["initial_prompt"] = a.hotwords
+    last = ""
+    for i in range(6):
+        try:
+            r = requests.post(url, json=body, headers={"Authorization": f"Bearer {a.cf_token}"}, timeout=300)
+        except requests.RequestException as e:
+            last = f"network error: {type(e).__name__}"
+            time.sleep(3 * (i + 1))
+            continue
+        if r.status_code in (401, 403):
+            raise SystemExit(f"Cloudflare rejected the credentials (HTTP {r.status_code}). The API token needs the permission 'Workers AI: Read' "
+                             f"(Account > Workers AI) and the Account ID must belong to the same account. Details: {r.text[:300]}")
+        if r.status_code == 429 or r.status_code >= 500:
+            last = f"HTTP {r.status_code}"
+            time.sleep(min(60, 4 * (i + 1) ** 2 / 2))
+            continue
+        try:
+            j = r.json()
+        except ValueError:
+            raise RuntimeError(f"Cloudflare returned a non-JSON answer (HTTP {r.status_code})")
+        if r.status_code == 200 and j.get("success", True) and j.get("result") is not None:
+            return j["result"]
+        raise RuntimeError(f"Cloudflare error (HTTP {r.status_code}): {str(j.get('errors') or j)[:300]}")
+    raise RuntimeError(f"Cloudflare kept failing after retries ({last})")
+
+
+def transcribe_cf(a, path, lang, prog):
+    """Cuts the recording into pieces, sends several to Cloudflare at once, stitches the text back in order."""
+    audio = Audio(path, a.cf_chunk)
+    prog.update(declared=audio.declared, done_s=0.0)
+    segs, info = [], types.SimpleNamespace(language=lang, language_probability=1.0)
+    state = {"offset": 0.0, "done_s": 0.0, "first": True}
+    results = []
+
+    def work(piece, off):
+        res = cf_run(a, encode_mp3(piece), lang_box[0])
+        return off, len(piece) / SR, res
+
+    lang_box = [lang]
+    with ThreadPoolExecutor(max_workers=max(1, a.parallel)) as ex:
+        pending = []
+        def drain(keep):
+            while len(pending) > keep:
+                off, dur, res = pending.pop(0).result()
+                results.append((off, res))
+                state["done_s"] += dur
+                prog["done_s"] = state["done_s"]
+        for piece in audio.chunks(smart=True):
+            off = state["offset"]
+            state["offset"] += len(piece) / SR
+            if state["first"]:
+                # the first piece alone decides the language when it is set to auto
+                state["first"] = False
+                o, dur, res = work(piece, off)
+                ti = res.get("transcription_info") or {}
+                if lang_box[0] is None and ti.get("language"):
+                    lang_box[0] = ti["language"]
+                info = types.SimpleNamespace(language=ti.get("language") or lang_box[0], language_probability=float(ti.get("language_probability") or 1.0))
+                results.append((o, res)); state["done_s"] += dur; prog["done_s"] = state["done_s"]
+                continue
+            pending.append(ex.submit(work, piece, off))
+            drain(a.parallel * 2 - 1)
+        drain(0)
+    for off, res in sorted(results, key=lambda x: x[0]):
+        for s_ in res.get("segments") or []:
+            t = (s_.get("text") or "").strip()
+            if not t:
+                continue
+            lp = s_.get("avg_logprob")
+            segs.append({"start": round(float(s_.get("start", 0)) + off, 2), "end": round(float(s_.get("end", 0)) + off, 2), "text": t,
+                         "conf": math.exp(lp) if lp is not None else 0.0})
+        if not (res.get("segments")) and (res.get("text") or "").strip():
+            segs.append({"start": round(off, 2), "end": round(off, 2), "text": res["text"].strip(), "conf": 0.0})
+    return segs, info, state["offset"], audio
+
+
+def cf_check(a):
+    """Cheap credential test: 2 seconds of silence (a fraction of a cent)."""
+    mp3 = encode_mp3(np.zeros(SR * 2, dtype=np.float32))
+    res = cf_run(a, mp3, "en")
+    print(f"Cloudflare Workers AI OK: model {CF_MODEL} answered (account {a.cf_account[:6]}...). Speech found in the test clip: {bool((res.get('text') or '').strip())}")
+
+
 class Beat(threading.Thread):
     """Tells the dashboard every ~20 s that the worker is alive and how far the current recording has got."""
 
@@ -204,6 +329,11 @@ def main():
     ap.add_argument("--beam", type=int, default=int(os.environ.get("WHISPER_BEAM", "0")), help="beam size (default 5 on GPU, 1 on CPU)")
     ap.add_argument("--chunk", type=int, default=600, help="seconds of audio held in memory at once")
     ap.add_argument("--hotwords", default=os.environ.get("WHISPER_HOTWORDS", ""), help="optional, e.g. 'SDLG, KCCA, Nansana, trade order' (not validated: check the results)")
+    ap.add_argument("--engine", default=os.environ.get("WHISPER_ENGINE", "local"), choices=["local", "cloudflare"],
+                    help="local = faster-whisper on this machine; cloudflare = Whisper large-v3-turbo on Cloudflare Workers AI (needs CF_ACCOUNT_ID and CF_API_TOKEN)")
+    ap.add_argument("--parallel", type=int, default=int(os.environ.get("CF_PARALLEL", "4")), help="cloudflare engine: pieces sent at the same time")
+    ap.add_argument("--cf-chunk", type=int, default=int(os.environ.get("CF_CHUNK", "300")), help="cloudflare engine: seconds of audio per request")
+    ap.add_argument("--check", action="store_true", help="cloudflare engine: test the credentials with a 2-second clip and stop")
     ap.add_argument("--limit", type=int, default=10, help="recordings fetched per request")
     ap.add_argument("--ids", default="", help="comma-separated submission ids to (re)transcribe")
     ap.add_argument("--loop", action="store_true", help="keep polling every --every seconds instead of stopping when the queue is empty")
@@ -217,19 +347,34 @@ def main():
     lang = None if a.language == "auto" else a.language
     os.makedirs(a.workdir, exist_ok=True)
 
-    try:
-        import ctranslate2
-        gpu = ctranslate2.get_cuda_device_count() > 0
-    except Exception:
-        gpu = False
-    device = ("cuda" if gpu else "cpu") if a.device == "auto" else a.device
-    model_name = ("large-v3-turbo" if device == "cuda" else "small") if a.model == "auto" else a.model
-    ctype = "float16" if device == "cuda" else "int8"
-    a.beam = a.beam or (5 if device == "cuda" else 1)
+    cloud = a.engine == "cloudflare"
+    if cloud:
+        a.cf_account = os.environ.get("CF_ACCOUNT_ID", "").strip()
+        a.cf_token = os.environ.get("CF_API_TOKEN", "").strip()
+        a.cf_base = os.environ.get("CF_API_BASE", "https://api.cloudflare.com/client/v4").rstrip("/")
+        if not a.cf_account or not a.cf_token:
+            sys.exit("Cloudflare engine: set CF_ACCOUNT_ID and CF_API_TOKEN (environment variables, never in a file you share).")
+        if a.check:
+            cf_check(a)
+            return
+        device, model_name, model = "cloudflare", "large-v3-turbo", None
+        print(f"worker v{VERSION} on {platform.node()} | engine: Cloudflare Workers AI (whisper-large-v3-turbo), {a.parallel} pieces of {a.cf_chunk}s in parallel. "
+              f"Audio leaves this machine for Cloudflare.", flush=True)
+    else:
+        try:
+            import ctranslate2
+            gpu = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            gpu = False
+        device = ("cuda" if gpu else "cpu") if a.device == "auto" else a.device
+        model_name = ("large-v3-turbo" if device == "cuda" else "small") if a.model == "auto" else a.model
+        ctype = "float16" if device == "cuda" else "int8"
+        a.beam = a.beam or (5 if device == "cuda" else 1)
 
-    from faster_whisper import WhisperModel
-    print(f"worker v{VERSION} on {platform.node()} | loading faster-whisper '{model_name}' ({ctype}, {device}), beam {a.beam} ...", flush=True)
-    model = WhisperModel(model_name, device=device, compute_type=ctype)
+        from faster_whisper import WhisperModel
+        print(f"worker v{VERSION} on {platform.node()} | loading faster-whisper '{model_name}' ({ctype}, {device}), beam {a.beam} ...", flush=True)
+        model = WhisperModel(model_name, device=device, compute_type=ctype)
+    spent = [0.0]
 
     state = {"model": model_name, "device": device, "done": 0, "failed": 0, "current": None, "prog": {}, "rtf": None,
              "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -266,7 +411,8 @@ def main():
                         with open(path, "wb") as f:
                             for ch in d.iter_content(1 << 16):
                                 f.write(ch)
-                    segs, info, duration, audio = transcribe(model, path, a, lang, state["prog"])
+                    segs, info, duration, audio = (transcribe_cf(a, path, lang, state["prog"]) if cloud else transcribe(model, path, a, lang, state["prog"]))
+                    spent[0] += duration / 60 * CF_PRICE_PER_MIN if cloud else 0
                     if not segs and duration < 5:
                         raise RuntimeError("no audio could be decoded from this file")
                     flags, conf, wpm = quality(segs, duration, info.language_probability if info else 1.0, lang)
@@ -277,7 +423,7 @@ def main():
                     payload = {
                         "submission_id": sid, "text": " ".join(s["text"] for s in segs),
                         "segments": [{k: s[k] for k in ("start", "end", "text")} for s in segs],
-                        "language": info.language if info else lang, "engine": "faster-whisper", "model": model_name,
+                        "language": info.language if info else lang, "engine": "cloudflare-workers-ai" if cloud else "faster-whisper", "model": model_name,
                         "confidence": round(conf, 3), "duration": round(duration, 1),
                         "flags": flags, "status": "review" if bad else "done",
                     }
@@ -306,7 +452,7 @@ def main():
                 break
             if not items:
                 time.sleep(a.every)
-        print(f"finished: {state['done']} transcribed, {state['failed']} failed", flush=True)
+        print(f"finished: {state['done']} transcribed, {state['failed']} failed" + (f" | Cloudflare usage this run about ${spent[0]:.2f}" if cloud else ""), flush=True)
     finally:
         beat.stop.set()
         state["current"] = None

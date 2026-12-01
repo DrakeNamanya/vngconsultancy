@@ -17,6 +17,25 @@ curl -O ${url}/worker.py
 export DASH_URL=${url}
 export ADMIN_KEY=<INGEST_TOKEN>
 python3 worker.py --loop`,
+    cf_win: `:: Cloud engine (Cloudflare Workers AI): no GPU or big RAM needed, about 10 min per 70 min recording.
+:: Create the token yourself in Cloudflare (My Profile > API Tokens > Workers AI template) and never paste it in chat.
+pip install numpy requests av
+curl -O ${url}/worker.py
+set DASH_URL=${url}
+set ADMIN_KEY=<INGEST_TOKEN>
+set CF_ACCOUNT_ID=<ACCOUNT_ID>
+set CF_API_TOKEN=<WORKERS_AI_TOKEN>
+python worker.py --engine cloudflare --check
+python worker.py --engine cloudflare --loop`,
+    cf_mac: `# Cloud engine (Cloudflare Workers AI): no GPU or big RAM needed
+pip3 install numpy requests av
+curl -O ${url}/worker.py
+export DASH_URL=${url}
+export ADMIN_KEY=<INGEST_TOKEN>
+export CF_ACCOUNT_ID=<ACCOUNT_ID>
+export CF_API_TOKEN=<WORKERS_AI_TOKEN>
+python3 worker.py --engine cloudflare --check
+python3 worker.py --engine cloudflare --loop`,
     colab: `# Google Colab (free GPU): Runtime > Change runtime type > T4 GPU, then run this in one cell
 !pip -q install faster-whisper numpy requests av
 !curl -sO ${url}/worker.py
@@ -55,9 +74,9 @@ VIEWS.transcription = async (v) => {
         <p class="mu" style="font-size:12.5px">Nothing is being transcribed right now. Start the worker on any computer using one of the options below.</p>`}
       ${d.recovered ? `<p class="mu">${d.recovered} recording(s) were stuck "processing" and have been put back in the queue.</p>` : ''}
       <details ${on ? '' : 'open'} style="margin-top:8px"><summary><b>How to start the worker</b></summary>
-        <div class="tabs-mini" id="cmd-tabs"><button data-c="win" class="on">Windows</button><button data-c="mac">Mac / Linux</button><button data-c="colab">Google Colab (GPU)</button></div>
+        <div class="tabs-mini" id="cmd-tabs"><button data-c="win" class="on">Windows</button><button data-c="mac">Mac / Linux</button><button data-c="colab">Google Colab (GPU)</button><button data-c="cf_win">Cloud engine (Windows)</button><button data-c="cf_mac">Cloud engine (Mac / Linux)</button></div>
         <pre id="cmd-box">${esc(cmds.win)}</pre>
-        <p class="mu" style="font-size:12px">Replace <code>&lt;INGEST_TOKEN&gt;</code> with the admin key. Needs about 4 GB of free RAM (or a GPU, which is 10 to 20 times faster). ffmpeg is not required. Add <code>--model medium</code> for better accuracy on accented English, or <code>--language lg</code> if interviews are in Luganda.</p>
+        <p class="mu" style="font-size:12px">Replace <code>&lt;INGEST_TOKEN&gt;</code> with the admin key. Needs about 4 GB of free RAM (or a GPU, which is 10 to 20 times faster). ffmpeg is not required. <b>Cloud engine:</b> sends audio to Cloudflare Workers AI (about US$0.03 per 60-min interview, no hardware needed, several pieces transcribed at once; the audio leaves your computer, so check this is allowed by your consent and data-protection terms). Run <code>--check</code> first to test the token. Local options: add <code>--model medium</code> for better accuracy on accented English, or <code>--language lg</code> if interviews are in Luganda.</p>
         <p><a href="/worker.py" download><button class="ghost" type="button"><i class="fa-solid fa-download"></i> Download worker.py</button></a></p>
       </details>
     </div>

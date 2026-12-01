@@ -111,6 +111,20 @@ export DASH_URL=https://<your-site>               # or http://localhost:3000
 export ADMIN_KEY=<INGEST_TOKEN>
 python worker.py --loop                           # --model medium for accuracy, --ids 123,456 to redo specific interviews
 ```
+### Cloud engine (Cloudflare Workers AI)
+For hundreds of recordings, or a computer without a GPU, the worker can send audio to Cloudflare Workers AI (`@cf/openai/whisper-large-v3-turbo`, about US$0.0005 per audio minute, roughly US$0.03 per 60-minute interview; the audio is billed to the Cloudflare account that owns the token).
+```bash
+pip install numpy requests av                      # faster-whisper is not needed for this engine
+export CF_ACCOUNT_ID=<32-character account id>
+export CF_API_TOKEN=<token with Account > Workers AI permission>   # create it in Cloudflare; never paste it in chat or commit it
+python worker.py --engine cloudflare --check        # 2 s silence test, costs a fraction of a cent
+python worker.py --engine cloudflare --loop         # --parallel 4 pieces at once, --cf-chunk 300 seconds per piece
+```
+- Each recording is cut into ~5 minute pieces at quiet moments, sent as mono 32 kbps MP3 (~1.2 MB), transcribed in parallel and stitched back by time offset. The first piece alone decides the language when it is on auto.
+- The same quality checks, claim and heartbeat logic apply. The dashboard shows the engine as device `cloudflare`.
+- Data protection: the audio leaves the machine. Confirm this fits the consent form and the client's data terms before using it. Workers AI states zero data retention for this model.
+- Not yet verified against the live service: maximum piece size and rate limit for Whisper, and accuracy on Ugandan-accented English compared with the local model. Run a 3-interview trial (`--ids a,b,c`) first.
+
 - Queue order: interviews with the thinnest typed notes first. Each recording is claimed atomically, so two workers never do the same file. A claim not refreshed for 30 min returns to the queue.
 - Recordings from KoboCollect often contain damaged AAC packets. The worker decodes packet by packet, replaces damaged parts with silence, and flags `damaged_audio` when 5% or more is lost.
 - Audio is streamed through the dashboard proxy (the Kobo token never leaves the server) and deleted after processing.
