@@ -63,7 +63,8 @@ VIEWS.coverage = async (v) => {
   const per = c.cols.filter(x => x.per_lg)
   const a4 = c.per_form.find(p => p.code === 'A4')
   const cell = (x, t) => { const n = x?.n || 0; const cls = n >= t ? 'ok' : n > 0 ? 'part' : 'none'; return `<td class="mx ${cls}" title="${n} submitted, ${x?.clean || 0} without serious errors">${n}<small>/${t}</small></td>` }
-  v.innerHTML = `<div class="hint"><b>Targets.</b> ${per.map(x => `<b>${x.code}</b> ${esc(x.label)}: ${x.per_lg} per LG`).join(' &middot; ')} &middot; <b>A4</b> National stakeholders: at least ${a4.target} in total. <b>Grand total ${c.target_total}</b> forms across ${c.rows.length} local governments. Declined interviews are not counted.</div>
+  VIEWS.coverage.state = { c, rows, per }
+  v.innerHTML = `<div class="toolbar" style="justify-content:flex-end">${pdfBtn('coverage')}</div><div class="hint"><b>Targets.</b> ${per.map(x => `<b>${x.code}</b> ${esc(x.label)}: ${x.per_lg} per LG`).join(' &middot; ')} &middot; <b>A4</b> National stakeholders: at least ${a4.target} in total. <b>Grand total ${c.target_total}</b> forms across ${c.rows.length} local governments. Declined interviews are not counted.</div>
   <div class="kpis">
     ${kpi(`${c.achieved}<small>/${c.target_total}</small>`, 'Forms toward target', pct(c.pct, 1) + ' complete')}
     ${c.per_form.filter(p => p.code !== 'A4').map(p => kpi(`${p.got}<small>/${p.target}</small>`, `${p.code} ${p.short}`, `${p.lgs_done}/${c.rows.length} LGs at target${p.no_lg ? ' &middot; ' + p.no_lg + ' without LG' : ''}`, p.got >= p.target ? 'navy' : 'gold')).join('')}
@@ -75,6 +76,7 @@ VIEWS.coverage = async (v) => {
   <tr class="tot"><td>Total</td><td></td>${per.map(x => { const p = c.per_form.find(z => z.code === x.code); return `<td class="mx ${p.got >= p.target ? 'ok' : p.got ? 'part' : 'none'}">${p.got}<small>/${p.target}</small></td>` }).join('')}<td>${c.achieved - a4.got}/${c.target_total - a4.target}</td><td></td></tr>
   </tbody></table></div><div class="legend" style="margin-top:8px"><span><i style="background:#cfe8d6"></i>target met</span><span><i style="background:#fff1d6"></i>some collected</span><span><i style="background:#f8e3e3"></i>nothing yet</span> &nbsp; Click a row to list that LG's submissions.</div></div>`
   v.querySelectorAll('tr.click').forEach(tr => tr.onclick = () => goTab('interviews', { lg: tr.dataset.lg }))
+  wirePdf(v)
 }
 
 // ------------------------------------------------------------------ Enumerators
@@ -83,11 +85,12 @@ VIEWS.enumerators = async (v) => {
   if (!r.rows.length) { v.innerHTML = empty('No submissions in this view', ''); return }
   const FORMS = ['A1', 'A2', 'A3', 'A4', 'A5', 'B1', 'B2']
   v.innerHTML = `<div class="hint"><b>Enumerator tracker.</b> IDs are normalised so <code>2</code>, <code>002</code> and <code>TAB-002</code> are grouped sensibly (<code>TAB 17</code> and <code>tab-017</code> are the same person). An ID that is a name, a long number or random keys is flagged because it cannot be traced back to a person. <b>${r.valid_ids}/${r.total}</b> IDs are in a usable format.</div>
-  <div class="toolbar"><label>Search<input type="search" id="e-q" placeholder="ID or local government"></label><label><input type="checkbox" id="e-bad"> only IDs with problems</label><span class="mu" id="e-n"></span></div>
+  <div class="toolbar"><label>Search<input type="search" id="e-q" placeholder="ID or local government"></label><label><input type="checkbox" id="e-bad"> only IDs with problems</label><span class="mu" id="e-n"></span><span style="flex:1"></span>${pdfBtn('enumerators')}</div>
   <div class="card"><div class="tw"><table class="tight"><thead><tr><th>Enumerator ID</th><th>Forms submitted</th><th>What</th><th>Where</th><th>Active</th><th>Median session</th><th>Avg words</th><th>Audio</th><th>GPS</th><th>Serious errors</th><th>Main issues</th></tr></thead><tbody id="e-body"></tbody></table></div></div>`
   const draw = () => {
     const q = $('#e-q').value.toLowerCase(), bad = $('#e-bad').checked
     const rows = r.rows.filter(x => (!q || (x.key + ' ' + x.raw.join(' ') + ' ' + x.lgs.map(lgName).join(' ')).toLowerCase().includes(q)) && (!bad || !x.valid_id || x.high))
+    VIEWS.enumerators.state = { r, rows, q, bad }
     $('#e-n').textContent = rows.length + ' IDs'
     $('#e-body').innerHTML = rows.map(x => `<tr class="click" data-k="${esc(x.key)}"><td><b>${esc(x.key)}</b>${x.raw.length > 1 || x.raw[0] !== x.key ? `<div class="mu" style="font-size:11px">typed as ${x.raw.map(esc).join(', ')}</div>` : ''}${x.valid_id ? '' : ' <span class="pill warn">ID not usable</span>'}</td>
       <td><b>${x.n}</b>${x.declined ? `<span class="mu"> +${x.declined} declined</span>` : ''}</td>
@@ -100,7 +103,7 @@ VIEWS.enumerators = async (v) => {
       <td>${flagPills(Object.entries(x.flags).sort((a, b) => b[1] - a[1]).map(e => e[0]), 3)}</td></tr>`).join('')
     $('#e-body').querySelectorAll('tr').forEach(tr => tr.onclick = () => showEnumerator(tr.dataset.k))
   }
-  $('#e-q').oninput = draw; $('#e-bad').onchange = draw; draw()
+  $('#e-q').oninput = draw; $('#e-bad').onchange = draw; draw(); wirePdf(v)
 }
 async function showEnumerator(key) {
   openDrawer('<div class="loading">Loading&hellip;</div>')
@@ -129,7 +132,7 @@ VIEWS.errors = async (v) => {
     <label>Severity<select id="x-s"><option value="">Any</option><option value="high" selected>Serious only</option></select></label>
     <label>Status<select id="x-st"><option value="open" selected>Needs attention</option><option value="recheck">Re-check</option><option value="valid">Confirmed valid</option><option value="">All</option></select></label>
     <label>Search<input type="search" id="x-q" placeholder="LG, enumerator, id"></label>
-    <button class="ghost sm" id="x-csv"><i class="fa-solid fa-download"></i> CSV</button><span class="mu" id="x-n"></span>
+    <button class="ghost sm" id="x-csv"><i class="fa-solid fa-download"></i> CSV</button><span class="mu" id="x-n"></span><span style="flex:1"></span>${pdfBtn('errors')}
   </div>
   <div class="card"><div class="tw"><table class="tight"><thead><tr><th>ID</th><th>Form</th><th>Where</th><th>Enumerator</th><th>Date</th><th>What is wrong</th><th>Status</th><th>Action</th></tr></thead><tbody id="x-body"></tbody></table></div></div>
   ${q.tests.length ? `<div class="card"><h3>Marked as test (excluded)</h3><div class="tw"><table class="tight"><thead><tr><th>ID</th><th>Form</th><th>Where</th><th>Enumerator</th><th>Note</th><th></th></tr></thead><tbody>${q.tests.map(t => `<tr><td>${t.id}</td><td>${esc(t.form)}</td><td>${esc(t.label)}</td><td>${esc(t.enumerator || '-')}</td><td>${esc(t.note)}</td><td><button class="sm ghost" data-rs="${t.id}">Restore</button></td></tr>`).join('')}</tbody></table></div></div>` : ''}`
@@ -143,6 +146,8 @@ VIEWS.errors = async (v) => {
     }).filter(f => (f.fl.length || (st === 'recheck' && f.status === 'recheck')) && (!st || (st === 'open' ? !['valid', 'recheck'].includes(f.status) || f.fl.some(x => !x.ack) : f.status === st))
       && (!t || (f.label + ' ' + (f.enumerator || '') + ' ' + f.id + ' ' + f.form).toLowerCase().includes(t)))
     shown.sort((a, b) => (b.fl.reduce((m, x) => Math.max(m, sev[x.sev]), 0) - a.fl.reduce((m, x) => Math.max(m, sev[x.sev]), 0)) || b.id - a.id)
+    const lab = id => $('#' + id).value ? $('#' + id).selectedOptions[0].textContent.replace(/\s*\(\d+\)$/, '') : ''
+    VIEWS.errors.state = { q, shown, sel: { g: lab('x-g'), k: lab('x-k'), s: $('#x-s').value ? lab('x-s') : '', st: $('#x-st').value ? lab('x-st') : '', t: $('#x-q').value } }
     $('#x-n').textContent = shown.length + ' records'
     $('#x-body').innerHTML = shown.slice(0, 300).map(f => `<tr data-i="${f.id}"><td class="click">${f.id}</td><td><span class="pill">${esc(f.form)}</span></td><td class="click"><b>${esc(f.label)}</b></td><td>${esc(f.enumerator || '-')}${f.ekey !== f.enumerator ? `<div class="mu" style="font-size:11px">${esc(f.ekey)}</div>` : ''}</td><td>${fmtDay(f.date)}</td>
       <td>${f.fl.map(x => `<div class="fline ${x.sev}"><b>${esc(FI(x.k).label)}</b> <span class="mu">${esc(x.msg)}</span></div>`).join('') || '<span class="mu">no open checks</span>'}${f.note ? `<div class="mu">Note: ${esc(f.note)}</div>` : ''}</td>
@@ -160,7 +165,7 @@ VIEWS.errors = async (v) => {
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([t], { type: 'text/csv' })); a.download = 'field_errors.csv'; a.click()
   }
   v.querySelectorAll('button[data-rs]').forEach(b => b.onclick = () => setStatus(+b.dataset.rs, 'auto', render))
-  draw()
+  draw(); wirePdf(v)
 }
 
 // ------------------------------------------------------------------ Submissions & audio

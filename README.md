@@ -42,6 +42,7 @@ Targets, minimum plausible session lengths and all error thresholds are in **`sr
 | Map | GPS of every interview (Leaflet + OpenStreetMap), coloured by form group |
 | Themes, LG comparison, Evidence & quotes, Closed questions, Triangulation | Qualitative analysis views |
 | Report | Findings report (print/PDF, Word, Markdown) |
+| PDF export | **Export PDF** button on Coverage vs target, Enumerators and Errors & review. The PDF (landscape A4) carries a box stating which filters were active (region, LG, respondent group, study round, plus the tab's own filters), KPI cards, a summary table and the full table, with the filters repeated on every page header. File names include the filters and date. Errors PDF has a blank "Follow-up action" column for the field team. Built in the browser with jsPDF (vendored in `public/static/vendor/`, loaded only when you click), so nothing is sent to a server |
 | Pipeline | Sync, re-code, form connection status, audio worker instructions, exports |
 
 ## Error checks (`src/api.ts` `qualityFlags`, `src/field.ts` `crossFlags`)
