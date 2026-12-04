@@ -31,7 +31,7 @@ import numpy as np
 import requests
 
 SR = 16000
-VERSION = "3"
+VERSION = "3.1"
 CF_MODEL = "@cf/openai/whisper-large-v3-turbo"
 CF_PRICE_PER_MIN = 0.000513      # USD per audio minute (Cloudflare Workers AI price list)
 
@@ -70,16 +70,29 @@ class Audio:
     def chunks(self, smart=False):
         """smart=True cuts each piece at the quietest moment in the last 6 s, so words are not split between pieces."""
         av = self.av
-        rs = av.AudioResampler(format="s16", layout="mono", rate=SR)
         buf, n = [], 0
         rate = self.st.codec_context.sample_rate or 32000
+        rss = {}                                   # one resampler per channel layout: KoboCollect files sometimes switch mono <-> stereo mid-file
+
+        def frame_parts(fr):
+            nch = len(fr.layout.channels)
+            if nch > 2:
+                raise ValueError(f"damaged frame ({nch} channels)")           # corrupt AAC sometimes decodes to 20-60 channels of noise
+            a = fr.to_ndarray()
+            if a.dtype.kind == "f" and (not np.isfinite(a).all() or np.abs(a).max() > 4.0):
+                raise ValueError("damaged frame (out-of-range samples)")      # garbage far outside the -1..1 range
+            key = (fr.layout.name, fr.format.name, fr.sample_rate)
+            if key not in rss:
+                rss[key] = av.AudioResampler(format="s16", layout="mono", rate=SR)
+            return [o.to_ndarray().reshape(-1) for o in rss[key].resample(fr)]
+
         for pkt in self.c.demux(self.st):
             if pkt.size == 0:
                 continue
             try:
                 frames = pkt.decode()
-                parts = [o.to_ndarray().reshape(-1) for fr in frames for o in rs.resample(fr)]
-            except av.error.FFmpegError:
+                parts = [x for fr in frames for x in frame_parts(fr)]
+            except (av.error.FFmpegError, ValueError):
                 self.bad += 1
                 secs = float(pkt.duration * pkt.time_base) if pkt.duration and pkt.time_base else 1024.0 / rate
                 self.bad_s += secs
@@ -97,13 +110,14 @@ class Audio:
                 out, rest = arr[:cut], arr[cut:]
                 buf, n = [rest], len(rest)
                 yield out.astype(np.float32) / 32768.0
-        try:
-            for o in rs.resample(None):
-                a = o.to_ndarray().reshape(-1)
-                buf.append(a)
-                n += len(a)
-        except av.error.FFmpegError:
-            pass
+        for r_ in rss.values():
+            try:
+                for o in r_.resample(None):
+                    a = o.to_ndarray().reshape(-1)
+                    buf.append(a)
+                    n += len(a)
+            except (av.error.FFmpegError, ValueError):
+                pass
         if n > SR:
             yield np.concatenate(buf).astype(np.float32) / 32768.0
         self.c.close()
@@ -386,9 +400,11 @@ def main():
 
     try:
         while True:
-            params = {"limit": a.limit}
+            params = {"limit": min(100, a.limit + len(seen))}     # skipped/failed files must never fill the whole page
             if ids_mode:
                 params["ids"] = a.ids
+            elif seen:
+                params["exclude"] = ",".join(str(i) for i in list(seen)[-300:])   # skipped ones must not hide the rest of the queue
             r = call("GET", f"{a.url}/api/pipeline/pending", params=params, headers=a.H)
             if r.status_code == 401:
                 sys.exit("The dashboard rejected the admin key (401). Check ADMIN_KEY.")
@@ -413,13 +429,17 @@ def main():
                                 f.write(ch)
                     segs, info, duration, audio = (transcribe_cf(a, path, lang, state["prog"]) if cloud else transcribe(model, path, a, lang, state["prog"]))
                     spent[0] += duration / 60 * CF_PRICE_PER_MIN if cloud else 0
-                    if not segs and duration < 5:
+                    if duration < 0.5:
                         raise RuntimeError("no audio could be decoded from this file")
                     flags, conf, wpm = quality(segs, duration, info.language_probability if info else 1.0, lang)
+                    if not segs:
+                        flags.append("no_speech")           # nothing recognised: a person decides, it must not count as transcribed
                     lost = (audio.bad_s / duration) if duration else 0
                     if lost >= 0.05:
                         flags.append("damaged_audio")
                     bad = {"repetition", "low_confidence", "little_speech"} & set(flags)
+                    if not segs:
+                        bad = bad | {"no_speech"}
                     payload = {
                         "submission_id": sid, "text": " ".join(s["text"] for s in segs),
                         "segments": [{k: s[k] for k in ("start", "end", "text")} for s in segs],
