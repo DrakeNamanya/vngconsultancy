@@ -212,7 +212,11 @@ app.get('/api/pipeline/pending', admin, async (c) => {
   await recoverStale(c)
   const lim = Math.min(Number(c.req.query('limit') || 20), 100)
   const ids = (c.req.query('ids') || '').split(',').map(Number).filter(Boolean)
-  const rows = await queueRows(c, ids.length ? ['pending', 'failed', 'review', 'done', 'rejected'] : ['pending', 'failed'], ids)
+  // `exclude` = ids this worker already tried in this run. Fresh recordings always come before ones that failed before, and
+  // recordings the worker already skipped never take up a slot, so a few unreadable files can no longer hide the rest of the queue.
+  const exclude = new Set((c.req.query('exclude') || '').split(',').map(Number).filter(Boolean))
+  let rows = await queueRows(c, ids.length ? ['pending', 'failed', 'review', 'done', 'rejected'] : ['pending', 'failed'], ids)
+  if (!ids.length) rows = rows.filter(r => !exclude.has(r.id)).sort((x: any, y: any) => (x.audio_status === 'failed' ? 1 : 0) - (y.audio_status === 'failed' ? 1 : 0))
   return c.json({ items: rows.slice(0, lim).map(r => ({ id: r.id, audio_url: r.audio_url, audio_name: r.audio_name, lg: r.lg, grp: r.grp, text_words: r.text_words, duration_sec: r.duration_sec })) })
 })
 // Atomic claim so two workers (or two runs) never transcribe the same recording
