@@ -126,6 +126,7 @@ python worker.py --engine cloudflare --loop         # --parallel 4 pieces at onc
 - Data protection: the audio leaves the machine. Confirm this fits the consent form and the client's data terms before using it. Workers AI states zero data retention for this model.
 - Not yet verified against the live service: maximum piece size and rate limit for Whisper, and accuracy on Ugandan-accented English compared with the local model. Run a 3-interview trial (`--ids a,b,c`) first.
 
+- Fresh recordings are always offered before ones that failed earlier, and a worker never asks again for a file it already tried in the current run, so a few unreadable recordings cannot hide the rest of the queue (v3.1). Corrupt AAC that decodes into 20-60 channel noise, or switches between mono and stereo, is replaced by silence and flagged `damaged_audio` instead of failing the file. Empty results go to **Needs review** (`no_speech`).
 - Queue order: interviews with the thinnest typed notes first. Each recording is claimed atomically, so two workers never do the same file. A claim not refreshed for 30 min returns to the queue.
 - Recordings from KoboCollect often contain damaged AAC packets. The worker decodes packet by packet, replaces damaged parts with silence, and flags `damaged_audio` when 5% or more is lost.
 - Audio is streamed through the dashboard proxy (the Kobo token never leaves the server) and deleted after processing.
